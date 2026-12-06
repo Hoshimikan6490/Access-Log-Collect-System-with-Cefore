@@ -690,8 +690,22 @@ cefnetd_object_forward_with_log_tag (
 					tagged_ok[group_idx[j]] = 1;
 				}
 			}
-		} else {
+		} else if (tag_lens[i] == poh->log_tag_len &&
+				   memcmp (tags[i], poh->log_tag, tag_lens[i]) == 0) {
+			/* The original Object already carries the Log Tag of these Faces */
 			cefnetd_object_forward (hdl, group, group_num, msg,
+				payload_len, header_len, pm, poh);
+			if (tagged_ok != NULL) {
+				for (j = 0; j < group_num; j++) {
+					tagged_ok[group_idx[j]] = 1;
+				}
+			}
+		} else {
+			/*
+			 * The Log Tag could not be set, so the original Object would carry the Log Tag
+			 * of another Interest.  It is forwarded without a Log Tag (as plain ICN) instead.
+			 */
+			cefnetd_object_forward_without_log_tag (hdl, group, group_num, msg,
 				payload_len, header_len, pm, poh);
 		}
 	}

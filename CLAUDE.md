@@ -41,6 +41,6 @@ A fork of NICT's [Cefore](https://github.com/cefore/cefore) 0.12.x (CCNx-1.0 ICN
 
 ## Invariants for packet rewriting
 
-- `cefnetd_packet_add_log_tag` / `_remove_log_tag` require `pkt_len == header_len + payload_len` and size limits; on failure add returns 0 and logs a warning for a length mismatch (caller keeps the original msg, i.e. forwards untagged), remove returns -1 (the Data is dropped: fail-closed by design, so a tagged Data is never forwarded when the tag cannot be removed).
+- `cefnetd_packet_add_log_tag` / `_remove_log_tag` require `pkt_len == header_len + payload_len` and size limits; on failure add returns 0 and logs a warning for a length mismatch (for an Interest the caller keeps the original msg, i.e. forwards untagged; for a Data `cefnetd_object_forward_with_log_tag` keeps the original msg only if it already carries that Face's tag, otherwise it takes the strip path so another Interest's tag is never forwarded), remove returns -1 (the Data is dropped: fail-closed by design, so a tagged Data is never forwarded when the tag cannot be removed).
 - Rebuilt packets go into `hdl->log_tag_buf`, never into the receive buffer or a cache entry; re-parse with `cefnetd_packet_reparse`.
 - Adding a packet field: update the TLV type in `cef_frame.h`, the parse in `cef_frame.c`, PIT storage in `cef_pit.h/.c`, and every length fix-up where the packet is rebuilt.
