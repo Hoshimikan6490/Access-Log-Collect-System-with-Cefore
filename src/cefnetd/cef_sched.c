@@ -159,8 +159,17 @@ cefnetd_nict_log_tag_find (
 				*torg_len = len;
 				res = CefC_NictTag_TorgOnly;
 			}
-			while (sub_index + CefC_S_TLF <= org_value_len) {
+			while (sub_index + CefC_S_Type <= org_value_len) {
 				uint16_t sub_len;
+				if (!(msg[org_value_pos + sub_index] & 0x80)) {
+					/* Only a type field (e.g. T_HW_FLAGS), same rule as		*/
+					/* cef_frame_opheader_user_tlv_parse						*/
+					sub_index += CefC_S_Type;
+					continue;
+				}
+				if (sub_index + CefC_S_TLF > org_value_len) {
+					break;
+				}
 				rd_hdr = (const struct tlv_hdr*) &msg[org_value_pos + sub_index];
 				sub_len = ntohs (rd_hdr->length);
 				if (sub_len > org_value_len - sub_index - CefC_S_TLF) {
