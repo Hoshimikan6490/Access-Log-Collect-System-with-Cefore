@@ -1,6 +1,6 @@
 # Access Log Transfer: Implementation Notes
 
-Companion to [Access Log Transfer Design.md](<Access Log Transfer Design.md>) ("the plan"). The plan holds the design; this file holds the decisions that led to it, the code facts behind them, the hazards to watch while implementing, the work order, and the open points. Code facts come from reading the source; nothing here has been built or run.
+Companion to [Access Log Transfer Design.md](<Access Log Transfer Design.md>) ("the plan"). The plan holds the design; this file holds the decisions that led to it, the code facts behind them, the hazards to watch when changing the code, the checks to run, and the choices open to review. The design is implemented, except for receiving the report at the Producer. Code facts come from reading the source; nothing here has been built or run.
 
 ## 1. Decisions
 
@@ -35,38 +35,29 @@ Why these, in short:
   - Reflexive Data is stored by the Content Store only if `expiry > 0`.
   - `cefpubfile` needs the Content Store only because it serves regular Reflexive Interests from the cache; reading the code, an application that answers them itself should not need it. This has not been tested.
 - A Trigger Interest is forwarded to **all** upstream Faces of the matching FIB entry (`cef_fib_forward_faceid_select`).
-- `cef_access_log_*` today: two buffers, `swap_locked` when `used >= swap_threshold`, `acquire`/`release` with no callers, `peek` used by `cefstatus`.
-- `cefnetd_handle_destroy` joins no thread (there is no `pthread_join` in cefnetd); the transfer thread must be joined explicitly.
+- `cef_access_log_*`: one aggregation state, snapshot copies in a bounded queue taken out by `cef_access_log_dequeue`, and `cef_access_log_peek` used by `cefstatus`.
+- `cefnetd_handle_destroy` stops and joins the transfer thread (`cef_access_log_xfer_destroy`) before `cef_access_log_destroy`.
+- `getaddrinfo` has no time limit and cannot be interrupted by the stop flag, so TCP destinations accept numeric addresses only (`AI_NUMERICHOST`).
 - `cefnetd_config_read`: `cefnetd_trim_line_string` removes all blanks and splits at the first `=` (a line with a second `=` is skipped, except `ACCESS_LOG_DEST`); individual parameters strip quotes themselves (see `LOG_TAG_NAME`). A repeated key is processed on each line, so `ACCESS_LOG_DEST` can be repeated.
 - `SIGPIPE` is ignored in cef_main.c.
 - `cef_client_present_timeus_calc` writes a global; the transfer thread must use `gettimeofday` directly. `CefT_CcnMsg_MsgBdy` is large; allocate it on the heap in the thread. `cef_frame_*_create` functions use no static buffers.
 
-## 3. Hazards while implementing
+## 3. Hazards when changing the code
 
 - **Mutex hold time.** The snapshot copy runs in the main thread; copy only used entries (the Name area can reach 64 MiB), and do nothing else under the mutex.
 - **Window rotation in two places** (the loop and `record`): keep the check in one function and call it from both.
 - **Rotation order.** Finalize the old window's snapshot before opening the new window; a final snapshot of an empty window is not created.
 - **Capacity counter.** Count entries created, including those that replaced an evicted entry, since the last snapshot; reset it at each snapshot and at rotation.
 - **Queue replacement** compares an eviction counter stored in each snapshot; do not compare window ids alone.
+- **Queue discard** must not simply drop the head: it may be a final snapshot waiting for its send delay while the transfer thread is idle (plan 4.2).
 - **Reserved Name check.** Apply it in three places: Interest tagging in `cefnetd_interest_forward`, the Data role selection in `cefnetd_incoming_object_process_core` (treat as strip), and `cefnetd_access_log_record`.
 - **Name components.** The first K components are the first K TLVs of the stored Name; do not count a chunk or RNP TLV as a component. Compare manual prefixes as Name TLV bytes on TLV boundaries, not as URI strings (URI conversion expands non-printable bytes to hexadecimal).
 - **Local socket.** The transfer thread connects after `cefnetd_running_f` is set, as the other threads wait for it. If cefnetd cannot be reached, report the failure and retry at the next transfer; do not spin.
 - **Join on shutdown.** Stop and join the transfer thread before `cef_access_log_destroy`.
-- **Existing messages and views.** The start-up log says "2 x entries"; `cefstatus --accesslog` and `doc/Daemon.md` describe two buffers; `ACCESS_LOG_SWAP_THRESHOLD` appears in `cef_define.h`, `cef_netd.c`, `config/cefnetd.conf.def`, and `doc/Configuration.md`.
 - **Build files.** A new source file must be added to `src/cefnetd/Makefile.am` and the checked-in `Makefile.in` must be updated.
 - **JSON.** Escape `router_id`; use OpenSSL (already linked) for Base64; keep each part under 4096 bytes including the header fields, which are repeated in every part.
 
-## 4. Work order
-
-1. Update `CLAUDE.md` (done together with this file) and review the plan.
-2. Aggregation: one state, windows, rotation, snapshot copy, capacity trigger, queue, warnings, configuration, `cefstatus --accesslog`, removal of `access_count`.
-3. Reserved Name exclusion (2.4).
-4. Report: grouping by Name, destination resolution, JSON, Base64, parts.
-5. Transfer thread with TCP (simple to check with a small length-prefixed receiver).
-6. Reflexive Forwarding transport, including the Trigger Interest resend.
-7. `config/cefnetd.conf.def`, `doc/Configuration.md`, `doc/Daemon.md`.
-
-## 5. Checks for the user to run
+## 4. Checks for the user to run
 
 - With a small window (`ACCESS_LOG_WINDOW=10`), confirm that windows close at multiples of the length and that an empty window sends nothing.
 - Make the buffer small and confirm the capacity snapshot, eviction warnings, and that the snapshot does not repeat on every record.
@@ -74,8 +65,10 @@ Why these, in short:
 - TCP: a receiver that reads the 4-byte length and the JSON, with the merge rule applied.
 - Reflexive Forwarding with the default 2-second lifetime, over one and over several routers; `cefsubfile` registered on the report Name can act as the receiver (it writes the parts to `RNP0x....out`). Check specifically that an application can answer regular Reflexive Interests without the Content Store.
 - A manual rule (ICN and TCP), a catch-all rule, and a wrong depth (expect the warning that names the destination).
+- A TCP rule with a host name (expect a start-up error).
+- `ACCESS_LOG_QUEUE_LEN=1`, a small buffer, and the default send delay: the final report of a window must still be sent when capacity snapshots of the next window fire during the delay.
 
-## 6. Open points (proposed values are already written in the plan)
+## 5. Choices open to review (implemented as written in the plan)
 
 1. Parameter names and defaults (plan section 8), in particular the rename of `ACCESS_LOG_SWAP_THRESHOLD` to `ACCESS_LOG_SNAPSHOT_THRESHOLD`.
 2. The window is not part of the entry key (2.2); plan section 7 used to say it was.

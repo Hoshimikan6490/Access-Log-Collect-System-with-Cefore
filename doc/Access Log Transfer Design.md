@@ -82,7 +82,7 @@ There is one aggregation state (a fixed-size hash table with LRU order). A mutex
 ### 4.2 Transfer Queue and Discard Policy
 
 - Use a bounded queue (`ACCESS_LOG_QUEUE_LEN`, default 4) so new snapshots can be created while the transfer thread is busy.
-- When the queue is full, discard the oldest unsent item and accept the new snapshot.
+- When the queue is full, discard the oldest unsent capacity snapshot; if the queue holds only final snapshots and the new one is a capacity snapshot, discard the new one. A final snapshot is discarded (the oldest first) only to accept another final snapshot. A final snapshot holds the last counts of its window and may still be waiting for its random send delay (6.2); because that delay is shorter than a window, its send time has passed before the next final snapshot arrives.
 - If the queue holds an older snapshot of the same window and no entries were evicted between that snapshot and the new one, replace the older item with the newer one and keep the newest `final` flag. If entries were evicted in between, keep both, because the newer snapshot no longer contains everything in the older one.
 - Write a console warning with the affected window when queued data is discarded. When aggregation entries are evicted to stay within the configured size, the least recently accessed entry is evicted first, and a warning names the window.
 - Avoid flooding the console: write the first warning of each kind in a window and a summary count at the end of the window.
@@ -98,14 +98,14 @@ Resolution uses only the Contents Names of the snapshot; it does not read the FI
 
 Example: with depth 1, `/ProducerA/video/videoA` is reported to `/ProducerA/_system/access-log/report`.
 
-A destination is either an ICN report Name, used as it is, or a TCP address. TCP is used only through a manual rule, because it cannot be derived from a Name. Each manual rule is one line in `cefnetd.conf`:
+A destination is either an ICN report Name, used as it is, or a numeric TCP address. TCP is used only through a manual rule, because it cannot be derived from a Name. Each manual rule is one line in `cefnetd.conf`:
 
 ```
 ACCESS_LOG_DEST=<prefix>,<destination>
 ```
 
 - `<prefix>` is a URI starting with `ccnx:/` and containing no comma. `ccnx:/` matches every Name; because manual rules win, such a rule makes step 2 unused.
-- `<destination>` is a full report Name (`ccnx:/ProducerA/_system/access-log/report`) or `tcp://host:port`.
+- `<destination>` is a full report Name (`ccnx:/ProducerA/_system/access-log/report`) or `tcp://address:port`. The address is a numeric IPv4 address or `[IPv6 address]`. Host names are not accepted: a name lookup has no time limit, so it would delay the following reports and the stop of cefnetd.
 - The line may be repeated. A malformed line is a start-up error. The value may contain `=` (a Name in URI form).
 
 Conditions for delivery, which the design does not check:
@@ -150,9 +150,9 @@ To avoid every router sending at the same moment, the first Trigger Interest of 
 
 Use the same JSON format and parts. Open a connection for each window, destination, and revision, send each part prefixed with its length as a 4-byte network-byte-order integer, and close the connection. Connecting has a timeout of 3 seconds, and sending all parts of the connection has a time limit of 10 seconds. Do not wait for a response and do not retry.
 
-## 7. Relationship to the Existing Implementation
+## 7. Changes from the Earlier Implementation
 
-The current implementation aggregates by Face-ID and Contents Name without the chunk number and keeps two buffers that are swapped when the threshold is reached. It has no windows, no transfer, and nothing calls `cef_access_log_acquire` / `_release`. The change replaces the two-buffer swap with one aggregation state plus snapshots and a queue, removes `access_count`, and changes `cefstatus --accesslog` to show the open window. The `chunk_count` counter becomes `data_return_count`. The memory use of the aggregation state is halved, so the start-up log message changes.
+The implementation before this design also aggregated by Face-ID and Contents Name without the chunk number, but kept two buffers that were swapped when a threshold was reached, and had no windows and no transfer. It was replaced by one aggregation state plus snapshots and a queue: `access_count` was removed, the `chunk_count` counter became `data_return_count`, `cefstatus --accesslog` shows the open window, and the memory use of the aggregation state was halved.
 
 ## 8. Parameters
 
@@ -173,7 +173,7 @@ Fixed in the code: part size (4096 bytes), TCP timeouts, Trigger Interest lifeti
 ## 9. Known Limitations
 
 - **Scale of aggregation.** The state holds one entry per (Face, Name). Many Consumers or many Names exceed the buffer, entries are evicted, and the result is undercounted (2.3). `unique_face_count` is the number of Face entries still present.
-- **Capacity snapshots can fire often** on a busy router, since there is no minimum interval between them. The queue then discards the oldest items.
+- **Capacity snapshots can fire often** on a busy router, since there is no minimum interval between them. The queue then discards capacity snapshots (4.2). With a short queue, a final snapshot that is waiting for its send delay can block the capacity snapshots of the next window.
 - **Receiver concurrency.** Many routers sending at once need a receiver that handles many sessions (`cefsubfile` handles 8). The random delay only spreads the load.
 - **Report size.** At most about 2 MB (several hundred parts) per snapshot with the defaults; a slow path may not finish within the resend limit.
 - **A slow or unreachable destination** delays the following items of the queue by up to the resend limit each.

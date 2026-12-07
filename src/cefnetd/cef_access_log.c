@@ -452,7 +452,7 @@ cef_access_log_peek (
 	}
 
 	pthread_mutex_lock (&al->mutex);
-	cb (arg, &al->buf, al->window_start, al->window_end, al->revision, al->q_len);
+	cb (arg, &al->buf, al->window_start, al->revision, al->q_len);
 	pthread_mutex_unlock (&al->mutex);
 }
 
@@ -570,7 +570,6 @@ cef_access_log_snapshot_locked (
 	snap->final = final;
 	snap->evicted = buf->evicted;
 	snap->entry_num = n;
-	snap->names_len = off;
 	snap->next = NULL;
 
 	/* The final snapshots of all routers would otherwise be sent at the same time */
@@ -636,6 +635,7 @@ cef_access_log_enqueue_locked (
 	CefT_AccessLog_Snapshot* prev = NULL;
 	CefT_AccessLog_Snapshot* same = NULL;
 	CefT_AccessLog_Snapshot* same_prev = NULL;
+	int drop_new;
 
 	/* The newest queued snapshot of the same window */
 	for (p = al->q_head; p != NULL; prev = p, p = p->next) {
@@ -662,13 +662,34 @@ cef_access_log_enqueue_locked (
 	}
 
 	if (al->q_len >= al->q_max) {
-		/* Discards the oldest unsent snapshot */
-		p = al->q_head;
-		al->q_head = p->next;
-		if (al->q_head == NULL) {
-			al->q_tail = NULL;
+		/*
+		 * Discards the oldest capacity snapshot, which may be the new one.  A final
+		 * snapshot holds the last counts of its window and may still be waiting for
+		 * its send time, so it is discarded only for another final snapshot.
+		 */
+		prev = NULL;
+		for (p = al->q_head; p != NULL && p->final; prev = p, p = p->next) {
+			;
 		}
-		al->q_len--;
+		drop_new = (p == NULL && !snap->final);
+		if (drop_new) {
+			p = snap;
+		} else {
+			if (p == NULL) {
+				/* Only final snapshots: the oldest one */
+				prev = NULL;
+				p = al->q_head;
+			}
+			if (prev != NULL) {
+				prev->next = p->next;
+			} else {
+				al->q_head = p->next;
+			}
+			if (al->q_tail == p) {
+				al->q_tail = prev;
+			}
+			al->q_len--;
+		}
 		if (al->queue_discard++ == 0) {
 			cef_log_write (CefC_Log_Warn,
 				"Access log: the transfer queue is full, the unsent snapshot of window_id=%llu "
@@ -676,6 +697,9 @@ cef_access_log_enqueue_locked (
 				(unsigned long long) (p->window_start / 1000000ULL), p->revision);
 		}
 		cef_access_log_snapshot_free (p);
+		if (drop_new) {
+			return;
+		}
 	}
 
 	if (al->q_tail != NULL) {

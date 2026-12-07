@@ -55,8 +55,10 @@
 # Range: 1 <= n <= 100
 #ACCESS_LOG_SNAPSHOT_THRESHOLD=80
 #
-# Number of snapshots which can wait for transfer.  When the queue is full,
-# the oldest unsent snapshot is discarded.
+# Number of snapshots which can wait for transfer.  When the queue is full, the oldest
+# unsent capacity snapshot (which may be the new one) is discarded.  The report of a
+# closed window is discarded only when the queue holds nothing else and another one
+# arrives.
 # Range: 1 <= n <= 64
 #ACCESS_LOG_QUEUE_LEN=4
 #
@@ -71,7 +73,9 @@
 # The rule of the longest matching prefix is used instead of ACCESS_LOG_DEST_DEPTH.
 # <prefix>      : ccnx:/ URI (no comma).  ccnx:/ matches every Name.
 # <destination> : a report Name containing /_system/access-log/report,
-#                 or tcp://host:port (JSON parts, each with a 4-byte length prefix)
+#                 or tcp://address:port (JSON parts, each with a 4-byte length prefix).
+#                 The address is a numeric IPv4 address or [IPv6 address];
+#                 host names are not accepted.
 #ACCESS_LOG_DEST=ccnx:/ProducerA,ccnx:/ProducerA/_system/access-log/report
 #ACCESS_LOG_DEST=ccnx:/ProducerB,tcp://192.0.2.10:9000
 #

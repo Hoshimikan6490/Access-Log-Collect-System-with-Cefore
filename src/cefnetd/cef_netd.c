@@ -6517,7 +6517,7 @@ cefnetd_config_read (
 			if (cef_access_log_dest_parse (ws,
 					&hdl->access_log_dest[hdl->access_log_dest_num]) < 0) {
 				cef_log_write (CefC_Log_Error,
-					"%s is malformed: %s (expected <ccnx:/prefix>,<ccnx:/.../_system/access-log/report | tcp://host:port>)\n",
+					"%s is malformed: %s (expected <ccnx:/prefix>,<ccnx:/.../_system/access-log/report | tcp://numeric-address:port>)\n",
 					CefC_ParamName_AccessLogDest, ws);
 				fclose (fp);
 				return (-1);

@@ -112,9 +112,8 @@ typedef struct CefT_AccessLog_Snapshot {
 	uint64_t	send_after;				/* Earliest send time (us, UTC)					*/
 	uint64_t	evicted;				/* Value of the eviction counter of the window	*/
 	uint32_t	entry_num;
-	uint32_t	names_len;
 	CefT_AccessLog_SnapEntry*	entries;	/* [entry_num]								*/
-	unsigned char*				names;		/* [names_len]								*/
+	unsigned char*				names;		/* Names of the entries, back to back		*/
 	struct CefT_AccessLog_Snapshot*	next;	/* Queue link									*/
 } CefT_AccessLog_Snapshot;
 
@@ -239,7 +238,6 @@ typedef int (*cef_access_log_peek_cb)(
 	void* arg,
 	const CefT_AccessLog_Buf* buf,
 	uint64_t window_start,					/* us										*/
-	uint64_t window_end,					/* us										*/
 	uint32_t revision,						/* Revision of the last snapshot (0: none)	*/
 	uint32_t queue_len						/* Snapshots waiting for transfer			*/
 );

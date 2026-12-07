@@ -206,6 +206,24 @@ cef_access_log_dest_parse (
 		rule->tcp_host[hlen] = '\0';
 		snprintf (rule->tcp_port, sizeof (rule->tcp_port), "%ld", port);
 		rule->is_tcp = 1;
+
+		/*
+		 * Only a numeric address: a name lookup has no time limit, and it would delay
+		 * the following reports and the stop of cefnetd.
+		 */
+		{
+			struct addrinfo hints;
+			struct addrinfo* ai = NULL;
+
+			memset (&hints, 0, sizeof (hints));
+			hints.ai_flags = AI_NUMERICHOST;
+			hints.ai_socktype = SOCK_STREAM;
+			if (getaddrinfo (rule->tcp_host, rule->tcp_port, &hints, &ai) != 0) {
+				free (work);
+				return (-1);
+			}
+			freeaddrinfo (ai);
+		}
 	} else if (strncmp (dest, "ccnx:/", 6) == 0) {
 		res = cef_frame_conversion_uri_to_name (dest, work);
 		if (res <= 0 || res > CefC_NAME_MAXLEN - CefC_S_TLF - CefC_RNP_Len) {
@@ -745,10 +763,11 @@ cef_access_log_send_tcp (
 	uint64_t deadline_us;
 
 	memset (&hints, 0, sizeof (hints));
+	hints.ai_flags = AI_NUMERICHOST;
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
 	if (getaddrinfo (rule->tcp_host, rule->tcp_port, &hints, &res) != 0 || res == NULL) {
-		snprintf (err, err_size, "cannot resolve the address");
+		snprintf (err, err_size, "invalid address");
 		return (-1);
 	}
 

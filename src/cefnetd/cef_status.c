@@ -157,7 +157,6 @@ cef_status_access_log_peek_cb (
 	void* arg,
 	const CefT_AccessLog_Buf* buf,
 	uint64_t window_start,
-	uint64_t window_end,
 	uint32_t revision,
 	uint32_t queue_len
 );
@@ -366,7 +365,6 @@ cef_status_access_log_peek_cb (
 	void* arg,
 	const CefT_AccessLog_Buf* buf,
 	uint64_t window_start,
-	uint64_t window_end,
 	uint32_t revision,
 	uint32_t queue_len
 ) {

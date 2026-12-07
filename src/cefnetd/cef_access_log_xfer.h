@@ -43,10 +43,10 @@
 typedef struct {
 	unsigned char	prefix[CefC_NAME_MAXLEN];		/* Name TLVs of the prefix				*/
 	uint16_t		prefix_len;						/* 0: matches every Name				*/
-	int				is_tcp;							/* 1: tcp://host:port					*/
+	int				is_tcp;							/* 1: tcp://address:port				*/
 	unsigned char	report_name[CefC_NAME_MAXLEN];	/* Name TLVs of the report Name			*/
 	uint16_t		report_name_len;
-	char			tcp_host[256];
+	char			tcp_host[256];					/* Numeric IPv4 / IPv6 address			*/
 	char			tcp_port[16];
 } CefT_AccessLog_DestRule;
 
