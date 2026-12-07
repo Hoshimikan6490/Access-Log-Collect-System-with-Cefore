@@ -54,6 +54,9 @@
 
 #define CefC_AccessLog_Idx_None				(-1)
 
+/* Buffer for the URI of a Name: the URI is up to about 2.8 times as long as the Name TLVs */
+#define CefC_AccessLog_Uri_Max				(CefC_NAME_MAXLEN * 3)
+
 /* The reserved Name components of the access-log report: /_system/access-log/report */
 #define CefC_AccessLog_Rsv_Comp1			"_system"
 #define CefC_AccessLog_Rsv_Comp2			"access-log"

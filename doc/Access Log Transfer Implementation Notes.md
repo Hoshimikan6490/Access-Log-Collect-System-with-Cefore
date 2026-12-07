@@ -34,6 +34,7 @@ Why these, in short:
   - `cefsubfile` (the receiver) registers the target Name with `CefC_T_OPT_APP_REG` (exact match), accepts at most 8 sessions (`CefC_Session_Limit`), sends 8 Reflexive Interests at once (`pipeline`), retries each up to 5 times about every 1.5 seconds, and sends Trigger Data when all chunks have arrived. It ignores a repeated Trigger Interest without a chunk number for a session that already exists.
   - Reflexive Data is stored by the Content Store only if `expiry > 0`.
   - `cefpubfile` needs the Content Store only because it serves regular Reflexive Interests from the cache; reading the code, an application that answers them itself should not need it. This has not been tested.
+- The URI form of a Name can be about 2.8 times as long as its TLVs (hexadecimal values, `APP:n=` types), and the conversion functions do not check the buffer size; the access log code uses `CefC_AccessLog_Uri_Max`. `cefnetd_pit_lifetime_update_for_reflexive` finds the TI-PIT by cutting the Name TLVs before the chunk number, without a URI conversion.
 - A Trigger Interest is forwarded to **all** upstream Faces of the matching FIB entry (`cef_fib_forward_faceid_select`).
 - `cef_access_log_*`: one aggregation state, snapshot copies in a bounded queue taken out by `cef_access_log_dequeue`, and `cef_access_log_peek` used by `cefstatus`.
 - `cefnetd_handle_destroy` stops and joins the transfer thread (`cef_access_log_xfer_destroy`) before `cef_access_log_destroy`.

@@ -4086,11 +4086,10 @@ cefnetd_pit_lifetime_update_for_reflexive (
 ) {
 	CefT_Pit_Entry* pe = NULL;
 	CefT_Down_Faces* dface = NULL;
-	char uri[CefC_NAME_MAXLEN];
 	uint16_t tmp_chunk_num_f = pm->chunk_num_f;
 	uint16_t tmp_name_len = pm->name_len;
-	uchar_t tmp_name[CefC_Max_Length] = {};
 	uint64_t new_lifetime;
+	int x;
 
 	if (poh->lifetime_f ==  0) {
 		return;
@@ -4100,17 +4099,22 @@ cefnetd_pit_lifetime_update_for_reflexive (
 		/* Search t-PIT */
 		pe = cef_pit_entry_search_templete_pit (pit_handle, pm, poh, peer_faceid);
 	} else {
-		/* Search TI-PIT */
-		memcpy(tmp_name, pm->name, CefC_Max_Length);
+		/* Search TI-PIT: its Name ends before the chunk number */
+		for (x = 0 ; x + CefC_S_TLF <= tmp_name_len ; ) {
+			struct tlv_hdr* thdr = (struct tlv_hdr*) &pm->name[x];
+
+			if (ntohs (thdr->type) == CefC_T_CHUNK) {
+				pm->name_len = (uint16_t) x;
+				break;
+			}
+			x += CefC_S_TLF + ntohs (thdr->length);
+		}
 		pm->chunk_num_f = 0;
-		cef_frame_conversion_name_to_uri_without_chunknum (pm->name, pm->name_len, uri);
-		pm->name_len = cef_frame_conversion_uri_to_name (uri, pm->name);
 
 		pe = cef_pit_entry_search_with_chunk (pit_handle, pm, poh, pm_restr_info);
 
 		pm->chunk_num_f = tmp_chunk_num_f;
 		pm->name_len = tmp_name_len;
-		memcpy(pm->name, tmp_name, CefC_Max_Length);
 	}
 
 	if (pe) {
@@ -6267,10 +6271,7 @@ cefnetd_log_tag_lookup_scan (
 	CefT_Netd_Handle* hdl,
 	CefT_CcnMsg_MsgBdy* pm
 ) {
-	/*
-	 * The conversion helper does no bounds checking. In the worst case every name byte is expanded to 2 hex characters, so the output is at most 2 * name_len plus the "ccnx:/" prefix and a few separators. The extra margin covers those.
-	 */
-	char uri[CefC_NAME_BUFSIZ + 16];
+	char uri[CefC_AccessLog_Uri_Max];		/* The conversion does not check the size	*/
 	uint16_t i;
 	int best_score = 0;						/* 0: none, wildcard: 1 + prefix length, exact: max */
 	int best_result = CefC_LogTag_NoMatch;

@@ -370,7 +370,7 @@ cef_status_access_log_peek_cb (
 ) {
 	int* fretp = (int*) arg;
 	char work_str[CefC_Max_Length];
-	char uri[CefC_NAME_BUFSIZ];
+	char uri[CefC_AccessLog_Uri_Max];
 	char first[40];
 	char last[40];
 	int32_t i;

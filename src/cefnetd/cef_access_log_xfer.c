@@ -57,7 +57,7 @@
 
 /* Rate limit of the warnings of one destination */
 typedef struct {
-	char		key[CefC_NAME_BUFSIZ + 16];
+	char		key[CefC_AccessLog_Uri_Max];
 	uint64_t	last_us;
 	uint32_t	suppressed;
 } CefT_AccessLog_WarnSlot;
@@ -365,7 +365,7 @@ cef_access_log_xfer_process (
 	size_t n = snap->entry_num;
 	size_t i, j;
 	unsigned char* dest;
-	char uri[CefC_NAME_BUFSIZ + 16];
+	char uri[CefC_AccessLog_Uri_Max];
 
 	items = (CefT_AccessLog_Item*) malloc (sizeof (CefT_AccessLog_Item) * n);
 	dest = (unsigned char*) malloc (CefC_NAME_MAXLEN);
@@ -392,7 +392,7 @@ cef_access_log_xfer_process (
 	/* One report per destination (the items of a destination are adjacent) */
 	for (i = 0; i < n && !x->stop; i = j) {
 		CefT_AccessLog_Report rep;
-		char dest_desc[CefC_NAME_BUFSIZ + 16];
+		char dest_desc[CefC_AccessLog_Uri_Max];
 		int res;
 		char err[128];
 
