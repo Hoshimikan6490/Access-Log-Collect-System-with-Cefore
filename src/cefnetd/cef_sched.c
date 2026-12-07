@@ -159,8 +159,17 @@ cefnetd_nict_log_tag_find (
 				*torg_len = len;
 				res = CefC_NictTag_TorgOnly;
 			}
-			while (sub_index + CefC_S_TLF <= org_value_len) {
+			while (sub_index + CefC_S_Type <= org_value_len) {
 				uint16_t sub_len;
+				if (!(msg[org_value_pos + sub_index] & 0x80)) {
+					/* Only a type field (e.g. T_HW_FLAGS), same rule as		*/
+					/* cef_frame_opheader_user_tlv_parse						*/
+					sub_index += CefC_S_Type;
+					continue;
+				}
+				if (sub_index + CefC_S_TLF > org_value_len) {
+					break;
+				}
 				rd_hdr = (const struct tlv_hdr*) &msg[org_value_pos + sub_index];
 				sub_len = ntohs (rd_hdr->length);
 				if (sub_len > org_value_len - sub_index - CefC_S_TLF) {
@@ -610,6 +619,34 @@ cefnetd_object_forward (
 }
 
 /*--------------------------------------------------------------------------------------
+	Forwards the Content Object to a group of Faces.  queued[j] is set to 1 only if the
+	Object was really put into the TX queue for group[j] (see cefnetd_frame_send_core).
+----------------------------------------------------------------------------------------*/
+static void
+cefnetd_object_forward_queued_get (
+	CefT_Netd_Handle* hdl,					/* cefnetd handle							*/
+	uint16_t group[], 						/* Face-IDs to forward						*/
+	uint16_t group_num, 					/* Number of Face-IDs to forward			*/
+	uint8_t queued[],						/* Out: 1 if queued for group[j]			*/
+	unsigned char* msg, 					/* message to forward						*/
+	uint16_t payload_len, 					/* Payload Length of this message			*/
+	uint16_t header_len,					/* Header Length of this message			*/
+	CefT_CcnMsg_MsgBdy* pm, 				/* Parsed message 							*/
+	CefT_CcnMsg_OptHdr* poh 				/* Parsed Option Header						*/
+) {
+	memset (queued, 0, group_num);
+	hdl->tx_queued_faceids = group;
+	hdl->tx_queued_num = group_num;
+	hdl->tx_queued = queued;
+
+	cefnetd_object_forward (hdl, group, group_num, msg, payload_len, header_len, pm, poh);
+
+	hdl->tx_queued = NULL;
+	hdl->tx_queued_faceids = NULL;
+	hdl->tx_queued_num = 0;
+}
+
+/*--------------------------------------------------------------------------------------
 	Forwards the specified Content Object with the Log Tag of each Face
 ----------------------------------------------------------------------------------------*/
 int											/* Returns a negative value if it fails 	*/
@@ -619,8 +656,9 @@ cefnetd_object_forward_with_log_tag (
 	uint16_t faceid_num, 					/* Number of Face-IDs to forward			*/
 	const unsigned char* const tags[],		/* Log Tag for each Face-ID					*/
 	const uint16_t tag_lens[],				/* Length of Log Tag for each Face-ID		*/
-	uint8_t tagged_ok[],					/* Out (may be NULL): 1 if the Object sent to
-											   faceids[i] carries tags[i]				*/
+	uint8_t tagged_ok[],					/* Out (may be NULL): 1 if an Object carrying
+											   tags[i] was put into the TX queue for
+											   faceids[i]								*/
 	unsigned char* msg, 					/* received message to handle				*/
 	uint16_t payload_len, 					/* Payload Length of this message			*/
 	uint16_t header_len,					/* Header Length of this message			*/
@@ -630,6 +668,7 @@ cefnetd_object_forward_with_log_tag (
 	uint16_t group[CefC_Fib_UpFace_Max];
 	uint16_t group_idx[CefC_Fib_UpFace_Max];
 	uint8_t done[CefC_Fib_UpFace_Max];
+	uint8_t queued[CefC_Fib_UpFace_Max];
 	/*
 	 * msg points into the receive buffer which also holds the following
 	 * packets, so the tagged Object is built in a separate buffer.
@@ -676,15 +715,29 @@ cefnetd_object_forward_with_log_tag (
 		}
 		if (tagged_f) {
 			/* pm/poh of the caller keep describing the original msg */
-			cefnetd_object_forward (hdl, group, group_num, tagged_msg,
+			cefnetd_object_forward_queued_get (hdl, group, group_num, queued, tagged_msg,
 				tagged_payload_len, tagged_header_len, &tagged_pm, &tagged_poh);
 			if (tagged_ok != NULL) {
 				for (j = 0; j < group_num; j++) {
-					tagged_ok[group_idx[j]] = 1;
+					tagged_ok[group_idx[j]] = queued[j];
+				}
+			}
+		} else if (tag_lens[i] == poh->log_tag_len &&
+				   memcmp (tags[i], poh->log_tag, tag_lens[i]) == 0) {
+			/* The original Object already carries the Log Tag of these Faces */
+			cefnetd_object_forward_queued_get (hdl, group, group_num, queued, msg,
+				payload_len, header_len, pm, poh);
+			if (tagged_ok != NULL) {
+				for (j = 0; j < group_num; j++) {
+					tagged_ok[group_idx[j]] = queued[j];
 				}
 			}
 		} else {
-			cefnetd_object_forward (hdl, group, group_num, msg,
+			/*
+			 * The Log Tag could not be set, so the original Object would carry the Log Tag
+			 * of another Interest.  It is forwarded without a Log Tag (as plain ICN) instead.
+			 */
+			cefnetd_object_forward_without_log_tag (hdl, group, group_num, msg,
 				payload_len, header_len, pm, poh);
 		}
 	}

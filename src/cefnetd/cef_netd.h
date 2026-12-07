@@ -219,6 +219,14 @@ typedef struct {
 	int				access_log_f;				/* 0:Disable 1:Enable access log		*/
 	// Scratch buffer (CefC_Max_Msg_Size bytes) in which a packet with a Log Tag is built.
 	unsigned char*	log_tag_buf;
+	/*
+	 * Set only while cefnetd_object_forward_with_log_tag forwards an Object (main thread):
+	 * cefnetd_frame_send_core sets tx_queued[k] to 1 when the Object is put into the
+	 * TX queue for tx_queued_faceids[k].  tx_queued is NULL otherwise.
+	 */
+	const uint16_t*	tx_queued_faceids;
+	uint8_t*		tx_queued;
+	uint16_t		tx_queued_num;
 	/* Access log buffer (NULL if ENABLE_ACCESS_LOG is 0) */
 	CefT_AccessLog*	access_log;
 	uint32_t		access_log_buf_size;		/* Entries of the aggregation state		*/
@@ -491,8 +499,9 @@ cefnetd_object_forward (
 	Forwards the specified Content Object with the Log Tag of each Face
 	tags[i] / tag_lens[i] is the Log Tag to put on the Object sent to faceids[i].
 	A Face whose tag_lens[i] is 0 gets the Object as it is.
-	tagged_ok (may be NULL) receives, for each Face, 1 only if the Object sent to it really
-	carries tags[i]; it is 0 when the tag could not be built and the original msg was sent.
+	tagged_ok (may be NULL) receives, for each Face, 1 only if an Object carrying tags[i]
+	was really put into the TX queue for it; it is 0 when the tag could not be built and
+	the Object was sent without it, or when nothing was queued (inactive Face, TX queue full).
 ----------------------------------------------------------------------------------------*/
 int											/* Returns a negative value if it fails 	*/
 cefnetd_object_forward_with_log_tag (
