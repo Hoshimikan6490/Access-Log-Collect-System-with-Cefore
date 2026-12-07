@@ -1262,7 +1262,7 @@ cefnetd_handle_create (
 		return (NULL);
 	}
 
-	/* Access log buffers (accumulation and transfer) */
+	/* Access log aggregation state and transfer handle */
 	if (hdl->access_log_f) {
 		if ((uint64_t) hdl->access_log_buf_size * hdl->access_log_name_max
 				> CefC_AccessLog_Max_NameMem) {
@@ -6387,7 +6387,11 @@ cefnetd_config_read (
 
 	/* Reads and records written values in the cefnetd's config file. */
 	while (fgets (buff, sizeof(buff)-1, fp) != NULL) {
+		int truncated_f;
+
 		buff[sizeof(buff)-1] = 0;
+		/* The line did not fit in the buffer (the last line may have no newline) */
+		truncated_f = (strchr (buff, '\n') == NULL && !feof (fp));
 
 		if (buff[0] == 0x23/* '#' */) {
 			continue;
@@ -6396,6 +6400,13 @@ cefnetd_config_read (
 		res = cefnetd_trim_line_string (buff, pname, ws);
 		if (res < 0) {
 			continue;
+		}
+
+		if (truncated_f && strcmp (pname, CefC_ParamName_AccessLogDest) == 0) {
+			cef_log_write (CefC_Log_Error,
+				"The line of %s is too long.\n", CefC_ParamName_AccessLogDest);
+			fclose (fp);
+			return (-1);
 		}
 
 		if (strcmp (pname, CefC_ParamName_PitSize) == 0) {

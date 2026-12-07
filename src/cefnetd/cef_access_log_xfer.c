@@ -80,8 +80,10 @@ struct CefT_AccessLog_Xfer {
 typedef struct {
 	const CefT_AccessLog_SnapEntry*	e;
 	const unsigned char*			name;
-	int								rule;			/* Index of the manual rule, -1: derived	*/
-	uint16_t						prefix_len;		/* Derived: length of the Producer namespace */
+	const CefT_AccessLog_DestRule*	tcp;			/* TCP destination, NULL: ICN				*/
+	const unsigned char*			dest;			/* ICN: report Name, or Producer namespace	*/
+	uint16_t						dest_len;
+	int								derived;		/* 1: dest is the Producer namespace		*/
 } CefT_AccessLog_Item;
 
 /* JSON parts of one report (one window, destination and revision) */
@@ -102,6 +104,8 @@ typedef struct {
 static void* cef_access_log_xfer_thread (void* arg);
 static void cef_access_log_xfer_process (CefT_AccessLog_Xfer* x, const CefT_AccessLog_Snapshot* snap);
 static int cef_access_log_item_cmp (const void* a, const void* b);
+static void cef_access_log_resolve_dest (const CefT_AccessLog_Xfer* x, CefT_AccessLog_Item* item);
+static int cef_access_log_dest_cmp (const CefT_AccessLog_Item* a, const CefT_AccessLog_Item* b);
 static int cef_access_log_same_name (const CefT_AccessLog_Item* a, const CefT_AccessLog_Item* b);
 static int cef_access_log_rule_match (const CefT_AccessLog_Xfer* x, const unsigned char* name, uint16_t name_len);
 static uint16_t cef_access_log_prefix_len (const unsigned char* name, uint16_t name_len, uint32_t depth);
@@ -383,9 +387,7 @@ cef_access_log_xfer_process (
 		const CefT_AccessLog_SnapEntry* e = &snap->entries[i];
 		items[i].e = e;
 		items[i].name = &snap->names[e->name_off];
-		items[i].rule = cef_access_log_rule_match (x, items[i].name, e->name_len);
-		items[i].prefix_len = (items[i].rule >= 0) ? 0 :
-			cef_access_log_prefix_len (items[i].name, e->name_len, x->dest_depth);
+		cef_access_log_resolve_dest (x, &items[i]);
 	}
 	qsort (items, n, sizeof (CefT_AccessLog_Item), cef_access_log_item_cmp);
 
@@ -396,9 +398,7 @@ cef_access_log_xfer_process (
 		int res;
 		char err[128];
 
-		for (j = i + 1; j < n && items[j].rule == items[i].rule &&
-				(items[i].rule >= 0 || (items[j].prefix_len == items[i].prefix_len &&
-				memcmp (items[j].name, items[i].name, items[i].prefix_len) == 0)); j++) {
+		for (j = i + 1; j < n && cef_access_log_dest_cmp (&items[i], &items[j]) == 0; j++) {
 			;
 		}
 
@@ -412,17 +412,17 @@ cef_access_log_xfer_process (
 			continue;
 		}
 
-		if (items[i].rule >= 0 && x->rules[items[i].rule].is_tcp) {
-			const CefT_AccessLog_DestRule* rule = &x->rules[items[i].rule];
+		if (items[i].tcp != NULL) {
+			const CefT_AccessLog_DestRule* rule = items[i].tcp;
 			snprintf (dest_desc, sizeof (dest_desc), "tcp://%s:%s", rule->tcp_host, rule->tcp_port);
 			res = cef_access_log_send_tcp (x, rule, snap, &rep, err, sizeof (err));
 		} else {
 			int dest_len;
-			if (items[i].rule >= 0) {
-				dest_len = x->rules[items[i].rule].report_name_len;
-				memcpy (dest, x->rules[items[i].rule].report_name, dest_len);
+			if (items[i].derived) {
+				dest_len = cef_access_log_derived_dest (items[i].dest, items[i].dest_len, dest);
 			} else {
-				dest_len = cef_access_log_derived_dest (items[i].name, items[i].prefix_len, dest);
+				dest_len = items[i].dest_len;
+				memcpy (dest, items[i].dest, dest_len);
 			}
 			if (dest_len <= 0) {
 				cef_log_write (CefC_Log_Warn,
@@ -464,17 +464,9 @@ cef_access_log_item_cmp (
 	const CefT_AccessLog_Item* ib = (const CefT_AccessLog_Item*) b;
 	int r;
 
-	if (ia->rule != ib->rule) {
-		return (ia->rule < ib->rule) ? -1 : 1;
-	}
-	if (ia->rule < 0) {
-		if (ia->prefix_len != ib->prefix_len) {
-			return (ia->prefix_len < ib->prefix_len) ? -1 : 1;
-		}
-		r = memcmp (ia->name, ib->name, ia->prefix_len);
-		if (r != 0) {
-			return (r);
-		}
+	r = cef_access_log_dest_cmp (ia, ib);
+	if (r != 0) {
+		return (r);
 	}
 	if (ia->e->name_len != ib->e->name_len) {
 		return (ia->e->name_len < ib->e->name_len) ? -1 : 1;
@@ -487,6 +479,71 @@ cef_access_log_item_cmp (
 		return (ia->e->faceid < ib->e->faceid) ? -1 : 1;
 	}
 	return (0);
+}
+
+/*--------------------------------------------------------------------------------------
+	Resolves the destination of an item.  A derived report Name is represented by the
+	Producer namespace; a manual report Name which has the same form is converted to it,
+	so that equal destinations are always equal here.
+----------------------------------------------------------------------------------------*/
+static void
+cef_access_log_resolve_dest (
+	const CefT_AccessLog_Xfer* x,
+	CefT_AccessLog_Item* item
+) {
+	int rule = cef_access_log_rule_match (x, item->name, item->e->name_len);
+	const CefT_AccessLog_DestRule* r;
+	unsigned char suffix[64];
+	int sl;
+
+	item->tcp = NULL;
+	if (rule < 0) {
+		item->derived = 1;
+		item->dest = item->name;
+		item->dest_len = cef_access_log_prefix_len (item->name, item->e->name_len, x->dest_depth);
+		return;
+	}
+	r = &x->rules[rule];
+	item->derived = 0;
+	if (r->is_tcp) {
+		item->tcp = r;
+		item->dest = NULL;
+		item->dest_len = 0;
+		return;
+	}
+	item->dest = r->report_name;
+	item->dest_len = r->report_name_len;
+	/* An empty namespace gives the reserved components only */
+	sl = cef_access_log_derived_dest (r->report_name, 0, suffix);
+	if (sl > 0 && r->report_name_len >= sl &&
+		memcmp (&r->report_name[r->report_name_len - sl], suffix, sl) == 0) {
+		item->derived = 1;
+		item->dest_len = (uint16_t) (r->report_name_len - sl);
+	}
+}
+
+/* Order of the destinations, 0 if they are the same */
+static int
+cef_access_log_dest_cmp (
+	const CefT_AccessLog_Item* a,
+	const CefT_AccessLog_Item* b
+) {
+	int r;
+
+	if ((a->tcp != NULL) != (b->tcp != NULL)) {
+		return (a->tcp != NULL) ? -1 : 1;
+	}
+	if (a->tcp != NULL) {
+		r = strcmp (a->tcp->tcp_host, b->tcp->tcp_host);
+		return (r != 0) ? r : strcmp (a->tcp->tcp_port, b->tcp->tcp_port);
+	}
+	if (a->derived != b->derived) {
+		return (a->derived < b->derived) ? -1 : 1;
+	}
+	if (a->dest_len != b->dest_len) {
+		return (a->dest_len < b->dest_len) ? -1 : 1;
+	}
+	return memcmp (a->dest, b->dest, a->dest_len);
 }
 
 static int
@@ -962,9 +1019,6 @@ cef_access_log_send_icn (
 		snprintf (err, err_size, "cannot send the Trigger Interest");
 		goto close_conn;
 	}
-	/* The following Trigger Interests carry a chunk number, which refreshes the t-PIT */
-	pm_TI->chunk_num_f = 1;
-	pm_TI->chunk_num = 0;
 	/* The last Trigger Interest is waited for until its lifetime ends */
 	next_us = cef_access_log_now_us () +
 		((x->retry_max > 0) ? CefC_AccessLog_TI_Resend_Us : CefC_AccessLog_TI_Lifetime_Ms * 1000ULL);
@@ -1034,12 +1088,20 @@ cef_access_log_send_icn (
 				int pn;
 				int cob_len;
 
-				if (!pm->chunk_num_f || pm->chunk_num >= rep->part_num) {
-					continue;
-				}
 				if (cef_frame_conversion_name_to_reflexivename (
 						pm->name, pm->name_len, rn, 0, pm->rnp_pos) != (int) sizeof (rnp_tmp) ||
 					memcmp (rn, rnp_tmp, sizeof (rnp_tmp)) != 0) {
+					continue;
+				}
+				/*
+				 * The receiver has the session: from now on the Trigger Interests carry
+				 * a chunk number, which only refreshes the t-PIT.  Until then they are
+				 * resent without it, because only such an Interest creates the t-PIT and
+				 * the session of the receiver (the first one may have been lost).
+				 */
+				pm_TI->chunk_num_f = 1;
+				pm_TI->chunk_num = 0;
+				if (!pm->chunk_num_f || pm->chunk_num >= rep->part_num) {
 					continue;
 				}
 				pn = cef_access_log_part_render (x, snap, rep, pm->chunk_num, part);

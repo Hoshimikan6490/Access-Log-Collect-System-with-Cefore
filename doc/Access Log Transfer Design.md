@@ -106,7 +106,7 @@ ACCESS_LOG_DEST=<prefix>,<destination>
 
 - `<prefix>` is a URI starting with `ccnx:/` and containing no comma. `ccnx:/` matches every Name; because manual rules win, such a rule makes step 2 unused.
 - `<destination>` is a full report Name (`ccnx:/ProducerA/_system/access-log/report`) or `tcp://address:port`. The address is a numeric IPv4 address or `[IPv6 address]`. Host names are not accepted: a name lookup has no time limit, so it would delay the following reports and the stop of cefnetd.
-- The line may be repeated. A malformed line is a start-up error. The value may contain `=` (a Name in URI form).
+- The line may be repeated. A malformed or too long line is a start-up error. The value may contain `=` (a Name in URI form).
 
 Conditions for delivery, which the design does not check:
 
@@ -142,7 +142,7 @@ Use Cefore Reflexive Forwarding for ICN transport. The router acts as a local ap
 2. The Producer sends Reflexive Interests (regular, with chunk numbers). The thread answers each one with Reflexive Data: chunk number *i*, `end_chunk_num = part_count - 1`, no expiry and no cache time, so it is not cached. Interests for chunks outside the range are ignored. A repeated Interest is answered again.
 3. The session ends when Trigger Data arrives or when the resend limit is exhausted. The Trigger Data is only the end of the session, not a storage confirmation.
 
-Routers cap Interest lifetimes (`REGULAR_INTEREST_MAX_LIFETIME`, default 2 seconds), and the state that routes Reflexive Interests back disappears one second after the Trigger Interest expires. The thread therefore resends the Trigger Interest every lifetime minus one second, as `cefpubfile` does, until the session ends, at most `ACCESS_LOG_TRIGGER_RETRY_MAX` times (default 8). After the last one it waits for the whole lifetime before giving up. This is the only retry; the data is never sent again after the session.
+Routers cap Interest lifetimes (`REGULAR_INTEREST_MAX_LIFETIME`, default 2 seconds), and the state that routes Reflexive Interests back disappears one second after the Trigger Interest expires. The thread therefore resends the Trigger Interest every lifetime minus one second until the session ends. Until the first Reflexive Interest arrives, it is resent without a chunk number, because only such an Interest creates the t-PIT and the receiver's session; after that it carries a chunk number, which refreshes the t-PIT, as `cefpubfile` does. It is resent at most `ACCESS_LOG_TRIGGER_RETRY_MAX` times (default 8). After the last one it waits for the whole lifetime before giving up. This is the only retry; the data is never sent again after the session.
 
 To avoid every router sending at the same moment, the first Trigger Interest of a final snapshot is delayed by a random time between 0 and `ACCESS_LOG_SEND_JITTER` seconds (default 30). Capacity snapshots are not delayed. The maximum delay is limited to the window length (with a warning at start-up), so that delayed snapshots do not pile up in the queue.
 
