@@ -44,7 +44,8 @@
 #define CefC_AccessLog_TI_Lifetime_Ms	2000	/* Lifetime of the Trigger Interest			*/
 #define CefC_AccessLog_TI_Resend_Us		1000000	/* Lifetime - 1 second (t-PIT margin)		*/
 #define CefC_AccessLog_Poll_Ms			100		/* Granularity of waits (stop check)		*/
-#define CefC_AccessLog_Tcp_Timeout_Ms	3000	/* Timeout of connect and send				*/
+#define CefC_AccessLog_Tcp_Timeout_Ms	3000	/* Timeout of connect						*/
+#define CefC_AccessLog_Tcp_Send_Ms		10000	/* Time limit to send all parts				*/
 #define CefC_AccessLog_Warn_Interval_Us	60000000ULL	/* Warning interval per destination	*/
 #define CefC_AccessLog_Warn_Slots		16
 #define CefC_AccessLog_RxBuf_Size		(CefC_Max_Msg_Size * 2)
@@ -741,6 +742,7 @@ cef_access_log_send_tcp (
 	uint32_t i;
 	char* part;
 	int ret = -1;
+	uint64_t deadline_us;
 
 	memset (&hints, 0, sizeof (hints));
 	hints.ai_family = AF_UNSPEC;
@@ -787,17 +789,7 @@ cef_access_log_send_tcp (
 			close (s);
 			continue;
 		}
-		if (fcntl (s, F_SETFL, flag) < 0) {
-			close (s);
-			continue;
-		}
-		{
-			struct timeval tv;
-			tv.tv_sec = CefC_AccessLog_Tcp_Timeout_Ms / 1000;
-			tv.tv_usec = (CefC_AccessLog_Tcp_Timeout_Ms % 1000) * 1000;
-			setsockopt (s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof (tv));
-		}
-		sock = s;
+		sock = s;		/* Stays non-blocking */
 	}
 	freeaddrinfo (res);
 	if (sock < 0) {
@@ -812,7 +804,8 @@ cef_access_log_send_tcp (
 		return (-1);
 	}
 	ret = 0;
-	for (i = 0; i < rep->part_num && ret == 0 && !x->stop; i++) {
+	deadline_us = cef_access_log_now_us () + CefC_AccessLog_Tcp_Send_Ms * 1000ULL;
+	for (i = 0; i < rep->part_num && ret == 0; i++) {
 		int len = cef_access_log_part_render (x, snap, rep, i, part + 4);
 		uint32_t nlen;
 		int sent = 0;
@@ -824,14 +817,28 @@ cef_access_log_send_tcp (
 		}
 		nlen = htonl ((uint32_t) len);
 		memcpy (part, &nlen, 4);
+		/* A slow receiver must not block the following reports or the stop of cefnetd */
 		while (sent < len + 4) {
-			ssize_t w = send (sock, part + sent, (size_t) (len + 4 - sent), 0);
-			if (w <= 0) {
+			ssize_t w;
+
+			if (x->stop || cef_access_log_now_us () >= deadline_us) {
+				snprintf (err, err_size, x->stop ? "stopped" : "send timed out");
+				ret = -1;
+				break;
+			}
+			w = send (sock, part + sent, (size_t) (len + 4 - sent), 0);
+			if (w > 0) {
+				sent += (int) w;
+			} else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+				struct pollfd pfd;
+				pfd.fd = sock;
+				pfd.events = POLLOUT;
+				poll (&pfd, 1, CefC_AccessLog_Poll_Ms);
+			} else {
 				snprintf (err, err_size, "send failed (%s)", strerror (errno));
 				ret = -1;
 				break;
 			}
-			sent += (int) w;
 		}
 	}
 	free (part);
@@ -870,7 +877,7 @@ cef_access_log_send_icn (
 	unsigned char rnp_tmp[CefC_S_TLF + CefC_RNP_Len];
 	size_t rxlen = 0;
 	uint32_t resends = 0;
-	uint64_t resend_us;
+	uint64_t next_us;			/* Time of the next resend, or of giving up	*/
 	int ret = -1;
 	int done = 0;
 	CefT_Connect* conn;
@@ -939,19 +946,22 @@ cef_access_log_send_icn (
 	/* The following Trigger Interests carry a chunk number, which refreshes the t-PIT */
 	pm_TI->chunk_num_f = 1;
 	pm_TI->chunk_num = 0;
-	resend_us = cef_access_log_now_us () + CefC_AccessLog_TI_Resend_Us;
+	/* The last Trigger Interest is waited for until its lifetime ends */
+	next_us = cef_access_log_now_us () +
+		((x->retry_max > 0) ? CefC_AccessLog_TI_Resend_Us : CefC_AccessLog_TI_Lifetime_Ms * 1000ULL);
 
 	while (!x->stop && !done) {
 		int n;
 
-		if (cef_access_log_now_us () >= resend_us) {
+		if (cef_access_log_now_us () >= next_us) {
 			if (resends >= x->retry_max) {
 				snprintf (err, err_size, "no Trigger Data (resend limit %u reached)", x->retry_max);
 				goto close_conn;
 			}
 			resends++;
 			cef_client_interest_input (fhdl, poh_TI, pm_TI);
-			resend_us = cef_access_log_now_us () + CefC_AccessLog_TI_Resend_Us;
+			next_us = cef_access_log_now_us () + ((resends < x->retry_max) ?
+				CefC_AccessLog_TI_Resend_Us : CefC_AccessLog_TI_Lifetime_Ms * 1000ULL);
 		}
 
 		n = cef_client_read_core (fhdl, &rxbuf[rxlen], (int) (CefC_AccessLog_RxBuf_Size - rxlen),

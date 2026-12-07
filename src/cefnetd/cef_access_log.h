@@ -195,6 +195,7 @@ cef_access_log_dequeue (
 
 /*--------------------------------------------------------------------------------------
 	Sets the max random delay (sec) of the send time of the final snapshots.
+	It is limited to the window length.
 	It spreads the reports of all routers which close the same window at the same time.
 ----------------------------------------------------------------------------------------*/
 void

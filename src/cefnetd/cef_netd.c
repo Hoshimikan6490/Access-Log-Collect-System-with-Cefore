@@ -6207,6 +6207,16 @@ cefnetd_log_tag_lookup (
 	if (cef_access_log_is_reserved_name (pm->name, pm->name_len)) {
 		return (CefC_LogTag_Disabled);
 	}
+#ifdef REFLEXIVE_FORWARDING
+	/*
+	 * A Reflexive Data (Name starting with the RNP) is part of a session such as the
+	 * report itself.  Its random Name identifies no content, but would match a root
+	 * wildcard of log_tag.yaml.
+	 */
+	if (pm->rnp_pos == 0) {
+		return (CefC_LogTag_Disabled);
+	}
+#endif // REFLEXIVE_FORWARDING
 
 	if (hdl->log_tag_content_num == 0 || pm->name_len > CefC_NAME_MAXLEN) {
 		return (CefC_LogTag_NoMatch);
@@ -6996,13 +7006,14 @@ cefnetd_trim_line_string (
 	wp = ws;
 
 	while (*wp) {
-		if (*wp == 0x3d /* '=' */) {
-			if (equal_f > 0) {
-				return (-1);
-			}
+		if (*wp == 0x3d /* '=' */ && equal_f < 0) {
 			equal_f = 1;
 			*rp = 0x00;
 			rp = p3;
+		} else if (*wp == 0x3d /* '=' */ &&
+				strcmp (p2, CefC_ParamName_AccessLogDest) != 0) {
+			/* Only ACCESS_LOG_DEST may have '=' in its value (a Name in URI form) */
+			return (-1);
 		} else {
 			*rp = *wp;
 			rp++;

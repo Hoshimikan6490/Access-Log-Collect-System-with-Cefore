@@ -60,6 +60,8 @@ The result may undercount after an eviction or a restart, but never double count
 
 The Name components `_system`, `access-log`, `report` in this order are reserved for access-log reports. A Name that contains them is treated as `collect: false` regardless of `log_tag.yaml`: no Log Tag is added to its Interests, any Log Tag on its Data is removed, and it is never recorded. Otherwise the router that sends a report would record the Trigger Data it receives as an access, and its windows would never be empty.
 
+The Reflexive Data of a report has only the RNP and a chunk number as its Name, so the reserved components cannot identify it. Every Reflexive Data (Name starting with the RNP), including that of other applications, is therefore treated the same way: it is never tagged or recorded.
+
 ## 3. Triggers
 
 - **Time:** close the window at its end. Do not send an empty window.
@@ -104,7 +106,7 @@ ACCESS_LOG_DEST=<prefix>,<destination>
 
 - `<prefix>` is a URI starting with `ccnx:/` and containing no comma. `ccnx:/` matches every Name; because manual rules win, such a rule makes step 2 unused.
 - `<destination>` is a full report Name (`ccnx:/ProducerA/_system/access-log/report`) or `tcp://host:port`.
-- The line may be repeated. A malformed line is a start-up error.
+- The line may be repeated. A malformed line is a start-up error. The value may contain `=` (a Name in URI form).
 
 Conditions for delivery, which the design does not check:
 
@@ -140,13 +142,13 @@ Use Cefore Reflexive Forwarding for ICN transport. The router acts as a local ap
 2. The Producer sends Reflexive Interests (regular, with chunk numbers). The thread answers each one with Reflexive Data: chunk number *i*, `end_chunk_num = part_count - 1`, no expiry and no cache time, so it is not cached. Interests for chunks outside the range are ignored. A repeated Interest is answered again.
 3. The session ends when Trigger Data arrives or when the resend limit is exhausted. The Trigger Data is only the end of the session, not a storage confirmation.
 
-Routers cap Interest lifetimes (`REGULAR_INTEREST_MAX_LIFETIME`, default 2 seconds), and the state that routes Reflexive Interests back disappears one second after the Trigger Interest expires. The thread therefore resends the Trigger Interest every lifetime minus one second, as `cefpubfile` does, until the session ends, at most `ACCESS_LOG_TRIGGER_RETRY_MAX` times (default 8). This is the only retry; the data is never sent again after the session.
+Routers cap Interest lifetimes (`REGULAR_INTEREST_MAX_LIFETIME`, default 2 seconds), and the state that routes Reflexive Interests back disappears one second after the Trigger Interest expires. The thread therefore resends the Trigger Interest every lifetime minus one second, as `cefpubfile` does, until the session ends, at most `ACCESS_LOG_TRIGGER_RETRY_MAX` times (default 8). After the last one it waits for the whole lifetime before giving up. This is the only retry; the data is never sent again after the session.
 
-To avoid every router sending at the same moment, the first Trigger Interest of a final snapshot is delayed by a random time between 0 and `ACCESS_LOG_SEND_JITTER` seconds (default 30). Capacity snapshots are not delayed.
+To avoid every router sending at the same moment, the first Trigger Interest of a final snapshot is delayed by a random time between 0 and `ACCESS_LOG_SEND_JITTER` seconds (default 30). Capacity snapshots are not delayed. The maximum delay is limited to the window length (with a warning at start-up), so that delayed snapshots do not pile up in the queue.
 
 ### 6.3 TCP
 
-Use the same JSON format and parts. Open a connection for each window, destination, and revision, send each part prefixed with its length as a 4-byte network-byte-order integer, and close the connection. Connection and send have a bounded timeout. Do not wait for a response and do not retry.
+Use the same JSON format and parts. Open a connection for each window, destination, and revision, send each part prefixed with its length as a 4-byte network-byte-order integer, and close the connection. Connecting has a timeout of 3 seconds, and sending all parts of the connection has a time limit of 10 seconds. Do not wait for a response and do not retry.
 
 ## 7. Relationship to the Existing Implementation
 

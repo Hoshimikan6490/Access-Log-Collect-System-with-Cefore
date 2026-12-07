@@ -593,10 +593,23 @@ cef_access_log_set_final_delay (
 	CefT_AccessLog* al,
 	uint32_t delay_sec
 ) {
+	uint32_t window_sec;
+
 	if (al == NULL) {
 		return;
 	}
 	pthread_mutex_lock (&al->mutex);
+	/*
+	 * A longer delay would pile up delayed final snapshots in the queue, which then
+	 * discards them before their send time.
+	 */
+	window_sec = (uint32_t) (al->window_us / 1000000ULL);
+	if (delay_sec > window_sec) {
+		cef_log_write (CefC_Log_Warn,
+			"Access log: the send delay (%u sec) is limited to the window length (%u sec)\n",
+			delay_sec, window_sec);
+		delay_sec = window_sec;
+	}
 	al->final_delay_sec = delay_sec;
 	pthread_mutex_unlock (&al->mutex);
 }

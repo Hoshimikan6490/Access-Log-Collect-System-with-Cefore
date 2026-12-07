@@ -37,7 +37,7 @@ Why these, in short:
 - A Trigger Interest is forwarded to **all** upstream Faces of the matching FIB entry (`cef_fib_forward_faceid_select`).
 - `cef_access_log_*` today: two buffers, `swap_locked` when `used >= swap_threshold`, `acquire`/`release` with no callers, `peek` used by `cefstatus`.
 - `cefnetd_handle_destroy` joins no thread (there is no `pthread_join` in cefnetd); the transfer thread must be joined explicitly.
-- `cefnetd_config_read`: `cefnetd_trim_line_string` removes all blanks and splits at the first `=`; individual parameters strip quotes themselves (see `LOG_TAG_NAME`). A repeated key is processed on each line, so `ACCESS_LOG_DEST` can be repeated.
+- `cefnetd_config_read`: `cefnetd_trim_line_string` removes all blanks and splits at the first `=` (a line with a second `=` is skipped, except `ACCESS_LOG_DEST`); individual parameters strip quotes themselves (see `LOG_TAG_NAME`). A repeated key is processed on each line, so `ACCESS_LOG_DEST` can be repeated.
 - `SIGPIPE` is ignored in cef_main.c.
 - `cef_client_present_timeus_calc` writes a global; the transfer thread must use `gettimeofday` directly. `CefT_CcnMsg_MsgBdy` is large; allocate it on the heap in the thread. `cef_frame_*_create` functions use no static buffers.
 

@@ -80,7 +80,7 @@
 #ACCESS_LOG_TRIGGER_RETRY_MAX=8
 #
 # The report of a closed window is sent after a random delay of 0 to n seconds,
-# so that the routers do not send at the same moment.
+# so that the routers do not send at the same moment.  n is limited to ACCESS_LOG_WINDOW.
 # Range: 0 <= n <= 600
 #ACCESS_LOG_SEND_JITTER=30
 
