@@ -156,7 +156,10 @@ static int
 cef_status_access_log_peek_cb (
 	void* arg,
 	const CefT_AccessLog_Buf* buf,
-	int is_active
+	uint64_t window_start,
+	uint64_t window_end,
+	uint32_t revision,
+	uint32_t queue_len
 );
 #if ((defined CefC_CefnetdCache) && (defined CefC_Develop))
 /*--------------------------------------------------------------------------------------
@@ -356,13 +359,16 @@ cef_status_access_log_output (
 }
 
 /*--------------------------------------------------------------------------------------
-	Output one access log buffer (called with the access log mutex held)
+	Output the open window of the access log (called with the access log mutex held)
 ----------------------------------------------------------------------------------------*/
 static int
 cef_status_access_log_peek_cb (
 	void* arg,
 	const CefT_AccessLog_Buf* buf,
-	int is_active
+	uint64_t window_start,
+	uint64_t window_end,
+	uint32_t revision,
+	uint32_t queue_len
 ) {
 	int* fretp = (int*) arg;
 	char work_str[CefC_Max_Length];
@@ -372,8 +378,10 @@ cef_status_access_log_peek_cb (
 	int32_t i;
 
 	snprintf (work_str, sizeof (work_str),
-		"Access Log (%s buffer) : %u/%u entries, evicted=%llu, skipped_long_name=%llu\n",
-		is_active ? "accumulation" : "transfer", buf->used, buf->capacity,
+		"Access Log (open window) : window_id=%llu, %u/%u entries, last_revision=%u, queued_snapshots=%u, "
+		"evicted=%llu, skipped_long_name=%llu\n",
+		(unsigned long long) (window_start / 1000000llu), buf->used, buf->capacity,
+		revision, queue_len,
 		(unsigned long long) buf->evicted, (unsigned long long) buf->skipped_long_name);
 	if ((*fretp = cef_status_add_output_to_rsp_buf (work_str)) != 0) {
 		return (1);
@@ -381,7 +389,7 @@ cef_status_access_log_peek_cb (
 	if (buf->used == 0) {
 		return (0);
 	}
-	sprintf (work_str, "  Face  Accesses  Chunks  First                       Last                        Name\n");
+	sprintf (work_str, "  Face  DataReturns  First                       Last                        Name\n");
 	if ((*fretp = cef_status_add_output_to_rsp_buf (work_str)) != 0) {
 		return (1);
 	}
@@ -407,9 +415,9 @@ cef_status_access_log_peek_cb (
 		sprintf (last + strlen (last), ".%06u", (unsigned int) (ent->last_ts % 1000000llu));
 
 		snprintf (work_str, sizeof (work_str),
-			"  %-5u %-9llu %-7llu %-27s %-27s %s\n",
-			ent->faceid, (unsigned long long) ent->access_count,
-			(unsigned long long) ent->chunk_count, first, last, uri);
+			"  %-5u %-11llu %-27s %-27s %s\n",
+			ent->faceid, (unsigned long long) ent->data_return_count,
+			first, last, uri);
 		if ((*fretp = cef_status_add_output_to_rsp_buf (work_str)) != 0) {
 			return (1);
 		}

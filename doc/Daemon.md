@@ -76,10 +76,10 @@ Below is the output of the "cefstatus" utility. "-v" and "--version" show the ve
 *PIT : num of the entries  
   &emsp;PIT entries*
 
-"--accesslog" shows only the access log buffers (for debugging) instead of the above. The buffers are not changed. It requires `ENABLE_ACCESS_LOG=1` in cefnetd.conf. The accumulation buffer, and the buffer waiting for transfer if there is one, are listed from the oldest to the newest entry. Face is the local Face-ID of cefnetd.
+"--accesslog" shows only the access log (for debugging) instead of the above. The state is not changed. It requires `ENABLE_ACCESS_LOG=1` in cefnetd.conf. The entries of the open window are listed from the oldest to the newest. Face is the local Face-ID of cefnetd and is never sent to the Producer.
 
-> *Access Log (accumulation buffer) : used/capacity entries, evicted=n, skipped_long_name=n*  
-*Face  Accesses  Chunks  First  Last  Name*
+> *Access Log (open window) : window_id=n, used/capacity entries, last_revision=n, queued_snapshots=n, evicted=n, skipped_long_name=n*  
+*Face  DataReturns  First  Last  Name*
 
 
 ### 1.4. FIB Entry Management

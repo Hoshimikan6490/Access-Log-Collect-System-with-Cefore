@@ -27,12 +27,12 @@
 #ENABLE_ACCESS_LOG=0
 
 #
-# Access log buffer (used only when ENABLE_ACCESS_LOG=1).
-# Two buffers (accumulation and transfer) of the same size are allocated.
-# Records of the same Face and the same Contents Name are aggregated into one entry.
-# When the accumulation buffer is full, the least recently accessed entry is overwritten.
+# Access log (used only when ENABLE_ACCESS_LOG=1).
+# Records of the same Face and the same Contents Name are aggregated into one entry
+# in one aggregation state.  When the state is full, the least recently accessed entry
+# is overwritten.
 #
-# Number of entries per buffer.
+# Number of entries of the aggregation state.
 # Range: 1 <= n <= 1048576
 #ACCESS_LOG_BUFFER_SIZE=4096
 #
@@ -43,9 +43,46 @@
 # otherwise cefnetd fails to start.
 #ACCESS_LOG_NAME_MAX=256
 #
-# Usage (%) of the accumulation buffer which triggers the swap with the transfer buffer.
+# Length (sec) of the aggregation window.
+# Windows are fixed UTC intervals aligned to the Unix epoch, so the routers need
+# synchronized clocks.  The window is reported to the Producer when it closes.
+# Range: 10 <= n <= 86400
+#ACCESS_LOG_WINDOW=600
+#
+# When the number of entries created since the last snapshot reaches this percentage of
+# ACCESS_LOG_BUFFER_SIZE, a cumulative snapshot is created and queued for transfer
+# (the window stays open).
 # Range: 1 <= n <= 100
-#ACCESS_LOG_SWAP_THRESHOLD=80
+#ACCESS_LOG_SNAPSHOT_THRESHOLD=80
+#
+# Number of snapshots which can wait for transfer.  When the queue is full,
+# the oldest unsent snapshot is discarded.
+# Range: 1 <= n <= 64
+#ACCESS_LOG_QUEUE_LEN=4
+#
+# Destination of the reports.  The Producer namespace is the first n components of the
+# Contents Name, and the report is sent to <namespace>/_system/access-log/report.
+# e.g. n=1: /ProducerA/video/videoA -> ccnx:/ProducerA/_system/access-log/report
+# The Producer must accept the Name, and the router needs a FIB entry which covers it.
+# Range: 1 <= n <= 32
+#ACCESS_LOG_DEST_DEPTH=1
+#
+# Manual destination rule (can be repeated up to 16 times).
+# The rule of the longest matching prefix is used instead of ACCESS_LOG_DEST_DEPTH.
+# <prefix>      : ccnx:/ URI (no comma).  ccnx:/ matches every Name.
+# <destination> : a report Name containing /_system/access-log/report,
+#                 or tcp://host:port (JSON parts, each with a 4-byte length prefix)
+#ACCESS_LOG_DEST=ccnx:/ProducerA,ccnx:/ProducerA/_system/access-log/report
+#ACCESS_LOG_DEST=ccnx:/ProducerB,tcp://192.0.2.10:9000
+#
+# Max number of resends of the Trigger Interest (Reflexive Forwarding) of one report.
+# Range: 0 <= n <= 64
+#ACCESS_LOG_TRIGGER_RETRY_MAX=8
+#
+# The report of a closed window is sent after a random delay of 0 to n seconds,
+# so that the routers do not send at the same moment.
+# Range: 0 <= n <= 600
+#ACCESS_LOG_SEND_JITTER=30
 
 #
 # Port number used by cefnetd.

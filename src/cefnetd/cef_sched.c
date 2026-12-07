@@ -410,7 +410,9 @@ cefnetd_interest_forward (
 		}
 		msg[CefC_O_Fix_HopLimit] = pm->hoplimit;
 	}
-	if (hdl->access_log_f && hdl->log_tag_buf != NULL) {
+	/* The access-log report (/_system/access-log/report) is never tagged */
+	if (hdl->access_log_f && hdl->log_tag_buf != NULL &&
+		!cef_access_log_is_reserved_name (pm->name, pm->name_len)) {
 		/*
 		 * msg points into the receive buffer which also holds the following
 		 * packets, so the tagged Interest is built in a separate buffer.
