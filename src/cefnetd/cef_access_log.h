@@ -234,28 +234,16 @@ cef_access_log_is_reserved_name (
 );
 
 /*--------------------------------------------------------------------------------------
-	Passes the open window to the callback while the mutex is held.
-	The state is not changed.  The callback returns 0 to continue.
+	Copies the open window.  The state is not changed.  The entries of the copy are
+	ordered from the oldest to the newest, and its revision is that of the last snapshot
+	of the window (0: none).  The caller frees it with cef_access_log_snapshot_free().
 ----------------------------------------------------------------------------------------*/
-typedef int (*cef_access_log_peek_cb)(
-	void* arg,
-	const CefT_AccessLog_Buf* buf,
-	uint64_t window_start,					/* us										*/
-	uint32_t revision,						/* Revision of the last snapshot (0: none)	*/
-	uint32_t queue_len						/* Snapshots waiting for transfer			*/
-);
-
-void
+CefT_AccessLog_Snapshot*					/* Returns NULL if it fails					*/
 cef_access_log_peek (
 	CefT_AccessLog* al,
-	cef_access_log_peek_cb cb,
-	void* arg
+	uint32_t* capacity,						/* Entries of the aggregation state			*/
+	uint32_t* queue_len,					/* Snapshots waiting for transfer			*/
+	uint64_t* skipped_long_name				/* Records skipped in the open window		*/
 );
-
-/*
- * Iterates the entries of a buffer from the oldest to the newest:
- *   for (i = buf->lru_head; i != CefC_AccessLog_Idx_None; i = buf->entries[i].lru_next)
- * The Name of entry i is at &buf->names[(size_t) i * buf->name_max] (entries[i].name_len bytes).
- */
 
 #endif // __CEF_ACCESS_LOG_HEADER__

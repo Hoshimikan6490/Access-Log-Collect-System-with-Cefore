@@ -202,7 +202,13 @@ static int
 cefnetd_trim_line_string (
 	const char* p1, 						/* target string for trimming 				*/
 	char* p2,								/* name string after trimming				*/
+	size_t p2_size,							/* size of p2								*/
 	char* p3								/* value string after trimming				*/
+);
+static int
+cefnetd_config_uint_parse (
+	const char* value,
+	int max
 );
 /*--------------------------------------------------------------------------------------
 	Closes faces
@@ -6216,11 +6222,12 @@ cefnetd_log_tag_lookup (
 	}
 #ifdef REFLEXIVE_FORWARDING
 	/*
-	 * A Reflexive Data (Name starting with the RNP) is part of a session such as the
-	 * report itself.  Its random Name identifies no content, but would match a root
-	 * wildcard of log_tag.yaml.
+	 * A Reflexive Data (Name starting with the RNP) and a Trigger Data (Name containing
+	 * the RNP) are parts of a session such as the report itself.  The random RNP makes
+	 * a new Name for every session, which would match a wildcard of log_tag.yaml and
+	 * fill the access log.
 	 */
-	if (pm->rnp_pos == 0) {
+	if (pm->rnp_pos >= 0) {
 		return (CefC_LogTag_Disabled);
 	}
 #endif // REFLEXIVE_FORWARDING
@@ -6397,7 +6404,7 @@ cefnetd_config_read (
 			continue;
 		}
 
-		res = cefnetd_trim_line_string (buff, pname, ws);
+		res = cefnetd_trim_line_string (buff, pname, sizeof (pname), ws);
 		if (res < 0) {
 			continue;
 		}
@@ -6501,8 +6508,8 @@ cefnetd_config_read (
 			}
 			hdl->access_log_dest_depth = (uint32_t) res;
 		} else if (strcmp (pname, CefC_ParamName_AccessLogRetryMax) == 0) {
-			res = atoi (ws);
-			if (res < 0 || res > CefC_AccessLog_Max_RetryMax) {
+			res = cefnetd_config_uint_parse (ws, CefC_AccessLog_Max_RetryMax);
+			if (res < 0) {
 				cef_log_write (CefC_Log_Error,
 					"%s must be between 0 and %d.\n",
 					CefC_ParamName_AccessLogRetryMax, CefC_AccessLog_Max_RetryMax);
@@ -6510,8 +6517,8 @@ cefnetd_config_read (
 			}
 			hdl->access_log_retry_max = (uint32_t) res;
 		} else if (strcmp (pname, CefC_ParamName_AccessLogJitter) == 0) {
-			res = atoi (ws);
-			if (res < 0 || res > CefC_AccessLog_Max_Jitter) {
+			res = cefnetd_config_uint_parse (ws, CefC_AccessLog_Max_Jitter);
+			if (res < 0) {
 				cef_log_write (CefC_Log_Error,
 					"%s must be between 0 and %d.\n",
 					CefC_ParamName_AccessLogJitter, CefC_AccessLog_Max_Jitter);
@@ -6991,10 +6998,29 @@ cefnetd_config_read (
 	return (1);
 }
 
+/*
+ * Converts a config value to an integer from 0 to max.  Unlike atoi, an empty or
+ * non-numeric value is an error and not 0.
+ */
+static int										/* Returns -1 if the value is invalid	*/
+cefnetd_config_uint_parse (
+	const char* value,
+	int max
+) {
+	char* end;
+	long v = strtol (value, &end, 10);
+
+	if (end == value || *end != '\0' || v < 0 || v > max) {
+		return (-1);
+	}
+	return ((int) v);
+}
+
 static int
 cefnetd_trim_line_string (
 	const char* p1, 							/* target string for trimming 			*/
 	char* p2,									/* name string after trimming			*/
+	size_t p2_size,								/* size of p2							*/
 	char* p3									/* value string after trimming			*/
 ) {
 	char ws[CefC_BufSiz_1KB];
@@ -7030,6 +7056,10 @@ cefnetd_trim_line_string (
 			/* Only ACCESS_LOG_DEST may have '=' in its value (a Name in URI form) */
 			return (-1);
 		} else {
+			/* A name which does not fit in p2 is not a parameter */
+			if (equal_f < 0 && (size_t) (rp - p2) >= p2_size - 1) {
+				return (-1);
+			}
 			*rp = *wp;
 			rp++;
 		}

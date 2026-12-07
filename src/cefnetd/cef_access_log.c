@@ -85,6 +85,11 @@ cef_access_log_rotate_locked (
 	uint64_t now
 );
 
+static CefT_AccessLog_Snapshot*
+cef_access_log_copy_locked (
+	const CefT_AccessLog* al
+);
+
 static void
 cef_access_log_snapshot_locked (
 	CefT_AccessLog* al,
@@ -439,21 +444,30 @@ cef_access_log_is_reserved_name (
 }
 
 /*--------------------------------------------------------------------------------------
-	Passes the open window to the callback without changing it (for cefstatus)
+	Copies the open window without changing it (for cefstatus).  The mutex is held only
+	while copying, so that formatting the entries does not stop the forwarding.
 ----------------------------------------------------------------------------------------*/
-void
+CefT_AccessLog_Snapshot*
 cef_access_log_peek (
 	CefT_AccessLog* al,
-	cef_access_log_peek_cb cb,
-	void* arg
+	uint32_t* capacity,
+	uint32_t* queue_len,
+	uint64_t* skipped_long_name
 ) {
-	if (al == NULL || cb == NULL) {
-		return;
+	CefT_AccessLog_Snapshot* snap;
+
+	if (al == NULL) {
+		return (NULL);
 	}
 
 	pthread_mutex_lock (&al->mutex);
-	cb (arg, &al->buf, al->window_start, al->revision, al->q_len);
+	snap = cef_access_log_copy_locked (al);
+	*capacity = al->buf.capacity;
+	*queue_len = al->q_len;
+	*skipped_long_name = al->buf.skipped_long_name;
 	pthread_mutex_unlock (&al->mutex);
+
+	return (snap);
 }
 
 /*--------------------------------------------------------------------------------------
@@ -513,15 +527,14 @@ cef_access_log_rotate_locked (
 }
 
 /*--------------------------------------------------------------------------------------
-	Creates a cumulative snapshot of the open window and puts it into the queue
-	(the mutex must be held).  The state of the window is not changed.
+	Makes a compact copy of the used entries of the open window, from the oldest to the
+	newest (the mutex must be held).  The state of the window is not changed.
 ----------------------------------------------------------------------------------------*/
-static void
-cef_access_log_snapshot_locked (
-	CefT_AccessLog* al,
-	int final
+static CefT_AccessLog_Snapshot*				/* Returns NULL if the allocation fails		*/
+cef_access_log_copy_locked (
+	const CefT_AccessLog* al
 ) {
-	CefT_AccessLog_Buf* buf = &al->buf;
+	const CefT_AccessLog_Buf* buf = &al->buf;
 	CefT_AccessLog_Snapshot* snap;
 	size_t total;
 	unsigned char* p;
@@ -529,21 +542,12 @@ cef_access_log_snapshot_locked (
 	uint32_t off = 0;
 	int32_t i;
 
-	/* The creation of this snapshot resets the capacity counter in any case */
-	al->created_since_snap = 0;
-	if (buf->used == 0) {
-		return;
-	}
-
 	total = sizeof (CefT_AccessLog_Snapshot)
 		+ (size_t) buf->used * sizeof (CefT_AccessLog_SnapEntry)
 		+ (size_t) buf->name_bytes;
 	snap = (CefT_AccessLog_Snapshot*) malloc (total);
 	if (snap == NULL) {
-		cef_log_write (CefC_Log_Warn,
-			"Access log: failed to allocate a snapshot of window_id=%llu (%s)\n",
-			(unsigned long long) (al->window_start / 1000000ULL), strerror (errno));
-		return;
+		return (NULL);
 	}
 	p = (unsigned char*) snap;
 	snap->entries = (CefT_AccessLog_SnapEntry*) (p + sizeof (CefT_AccessLog_Snapshot));
@@ -566,11 +570,42 @@ cef_access_log_snapshot_locked (
 
 	snap->window_start = al->window_start;
 	snap->window_end = al->window_end;
-	snap->revision = ++al->revision;
-	snap->final = final;
+	snap->revision = al->revision;
+	snap->final = 0;
+	snap->send_after = 0;
 	snap->evicted = buf->evicted;
 	snap->entry_num = n;
 	snap->next = NULL;
+
+	return (snap);
+}
+
+/*--------------------------------------------------------------------------------------
+	Creates a cumulative snapshot of the open window and puts it into the queue
+	(the mutex must be held).  The state of the window is not changed.
+----------------------------------------------------------------------------------------*/
+static void
+cef_access_log_snapshot_locked (
+	CefT_AccessLog* al,
+	int final
+) {
+	CefT_AccessLog_Snapshot* snap;
+
+	/* The creation of this snapshot resets the capacity counter in any case */
+	al->created_since_snap = 0;
+	if (al->buf.used == 0) {
+		return;
+	}
+
+	snap = cef_access_log_copy_locked (al);
+	if (snap == NULL) {
+		cef_log_write (CefC_Log_Warn,
+			"Access log: failed to allocate a snapshot of window_id=%llu (%s)\n",
+			(unsigned long long) (al->window_start / 1000000ULL), strerror (errno));
+		return;
+	}
+	snap->revision = ++al->revision;
+	snap->final = final;
 
 	/* The final snapshots of all routers would otherwise be sent at the same time */
 	snap->send_after = cef_access_log_now_us ();

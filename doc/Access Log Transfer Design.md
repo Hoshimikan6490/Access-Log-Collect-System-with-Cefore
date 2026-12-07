@@ -60,7 +60,7 @@ The result may undercount after an eviction or a restart, but never double count
 
 The Name components `_system`, `access-log`, `report` in this order are reserved for access-log reports. A Name that contains them is treated as `collect: false` regardless of `log_tag.yaml`: no Log Tag is added to its Interests, any Log Tag on its Data is removed, and it is never recorded. Otherwise the router that sends a report would record the Trigger Data it receives as an access, and its windows would never be empty.
 
-The Reflexive Data of a report has only the RNP and a chunk number as its Name, so the reserved components cannot identify it. Every Reflexive Data (Name starting with the RNP), including that of other applications, is therefore treated the same way: it is never tagged or recorded.
+The Reflexive Data of a report has only the RNP and a chunk number as its Name, so the reserved components cannot identify it. Every Reflexive Data (Name starting with the RNP), including that of other applications, is therefore treated the same way: it is never tagged or recorded. The same applies to every Trigger Data (Name containing the RNP): the RNP is random for each session, so recording it would create a new entry per session and push other entries out of the aggregation state.
 
 ## 3. Triggers
 
