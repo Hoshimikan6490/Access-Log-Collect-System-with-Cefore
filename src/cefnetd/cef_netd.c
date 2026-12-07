@@ -4710,7 +4710,10 @@ cef_dbg_write (CefC_Dbg_Fine, "elem.msg_len(%d) and CCN pkt_len(%d) are inconsis
 				uint8_t face_tagged[CefC_Fib_UpFace_Max];
 				cefnetd_object_forward_with_log_tag (hdl, faceids, face_num,
 					face_tags, face_tag_lens, face_tagged, msg, payload_len, header_len, &pm, &poh);
-				/* Records the access of the Faces which really got the Log Tag of this router */
+				/*
+				 * Records the access of the Faces to which the Data with the Log Tag of this
+				 * router was really sent (put into the TX queue)
+				 */
 				cefnetd_access_log_record (hdl, faceids, face_tags, face_tag_lens,
 					face_tagged, (uint16_t) face_num, &pm);
 			} else if (log_tag_strip_f) {
@@ -6316,7 +6319,7 @@ cefnetd_access_log_record (
 	const uint16_t faceids[],				/* Face-IDs to which the Data is forwarded	*/
 	const unsigned char* const tags[],		/* Log Tag sent to each Face-ID				*/
 	const uint16_t tag_lens[],				/* Length of the Log Tag for each Face-ID	*/
-	const uint8_t tagged_ok[],				/* 1: the Data sent to the Face carries the tag	*/
+	const uint8_t tagged_ok[],				/* 1: the Data with the tag was queued to the Face	*/
 	uint16_t face_num,						/* Number of Face-IDs						*/
 	CefT_CcnMsg_MsgBdy* pm					/* Parsed message							*/
 ) {
@@ -9733,6 +9736,21 @@ cef_dbg_write (CefC_Dbg_Fine, "cef_rngque_push failed, discarded packet.\n");
 #ifdef CefC_Debug
 		cef_dbg_write (CefC_Dbg_Fine, "cef_rngque_push retry, %d times.\n", j);
 #endif // CefC_Debug
+	}
+
+	/*
+	 * Access log: reports the Faces to which the Object was really queued.
+	 * tx_elem may already be freed by the TX thread, so only the arguments are used.
+	 */
+	if ( j < CefC_QueuingRetryLimit && hdl->tx_queued != NULL &&
+		 msg[CefC_O_Fix_Type] == CefC_PT_OBJECT ){
+		for ( int i = 0; i < faceid_num; i++ ){
+			for ( int k = 0; k < hdl->tx_queued_num; k++ ){
+				if ( hdl->tx_queued_faceids[k] == faceid[i] ){
+					hdl->tx_queued[k] = 1;
+				}
+			}
+		}
 	}
 }
 
