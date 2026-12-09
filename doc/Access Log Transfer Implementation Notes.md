@@ -63,7 +63,7 @@ Why these, in short:
 - With a small window (`ACCESS_LOG_WINDOW=10`), confirm that windows close at multiples of the length and that an empty window sends nothing.
 - Make the buffer small and confirm the capacity snapshot, eviction warnings, and that the snapshot does not repeat on every record.
 - Confirm that a router never records its own report session (D3).
-- TCP: a receiver that reads the 4-byte length and the JSON, with the merge rule applied.
+- TCP: a receiver that reads the 4-byte length and the JSON, with the merge rule applied. The Producer receiver also computes the estimated retrieval count (design 2.3).
 - Reflexive Forwarding with the default 2-second lifetime, over one and over several routers; `cefsubfile` registered on the report Name can act as the receiver (it writes the parts to `RNP0x....out`). Check specifically that an application can answer regular Reflexive Interests without the Content Store.
 - A manual rule (ICN and TCP), a catch-all rule, and a wrong depth (expect the warning that names the destination).
 - A TCP rule with a host name (expect a start-up error).

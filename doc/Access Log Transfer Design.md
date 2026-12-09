@@ -2,7 +2,7 @@
 
 ## 1. Purpose and Scope
 
-This design covers collecting access-log aggregates at a router, selecting them for transfer by time or capacity, converting them to a report, and sending the report to a configured destination (normally the Producer). Processing after a report is received is out of scope, except for the merge rule in 2.3, which the receiver must follow for the numbers to be meaningful.
+This design covers collecting access-log aggregates at a router, selecting them for transfer by time or capacity, converting them to a report, and sending the report to a configured destination (normally the Producer). Processing after a report is received is out of scope, except for the merge rule in 2.3, which the receiver must follow for the numbers to be meaningful, and the estimated retrieval count derived from the merged values (also 2.3).
 
 Transfer is best effort. The router attempts to send the report; it does not require an application-level receipt or storage confirmation. The only repetition is the bounded resend of the Trigger Interest in 6.2; a report is never sent again after its session has ended.
 
@@ -55,6 +55,14 @@ Entries can be evicted when the buffer is full, and an evicted key restarts from
 The result may undercount after an eviction or a restart, but never double counts.
 
 `revision` starts at 1 in each window and increases by one for every snapshot of that window; it is shared by all destinations of the snapshot. `final` is 1 only on the snapshot created when the window closes.
+
+**Estimated retrieval count.** `data_return_count` counts Data, so it cannot compare contents of different sizes. The receiver (the Producer) estimates the number of retrievals of a content as follows. Routers and the report format do not change.
+
+1. Merge the reports with the rule above.
+2. Add up the merged `data_return_count` of the Contents Name over the windows (and routers) of interest.
+3. Divide the sum by the number of chunks of that content (end chunk number + 1), which the Producer knows from what it published.
+
+Divide only after adding up, because one retrieval may span two windows, and do not round. The result is an estimate: retransmitted Data raise it, an abandoned retrieval counts as a fraction, lost records (eviction, restart, unsent reports) lower it, and it is wrong if the content under the same Name is replaced by one of a different size.
 
 ### 2.4 Reserved Report Name
 
