@@ -202,7 +202,13 @@ static int
 cefnetd_trim_line_string (
 	const char* p1, 						/* target string for trimming 				*/
 	char* p2,								/* name string after trimming				*/
+	size_t p2_size,							/* size of p2								*/
 	char* p3								/* value string after trimming				*/
+);
+static int
+cefnetd_config_uint_parse (
+	const char* value,
+	int max
 );
 /*--------------------------------------------------------------------------------------
 	Closes faces
@@ -837,7 +843,14 @@ cefnetd_handle_create (
 	hdl->access_log			= NULL;
 	hdl->access_log_buf_size	= CefC_AccessLog_Default_BufSize;
 	hdl->access_log_name_max	= CefC_AccessLog_Default_NameMax;
-	hdl->access_log_swap_pct	= CefC_AccessLog_Default_SwapPct;
+	hdl->access_log_snap_pct	= CefC_AccessLog_Default_SnapPct;
+	hdl->access_log_window		= CefC_AccessLog_Default_Window;
+	hdl->access_log_queue_len	= CefC_AccessLog_Default_QueueLen;
+	hdl->access_log_dest_depth	= CefC_AccessLog_Default_DestDepth;
+	hdl->access_log_retry_max	= CefC_AccessLog_Default_RetryMax;
+	hdl->access_log_jitter		= CefC_AccessLog_Default_Jitter;
+	hdl->access_log_dest_num	= 0;
+	hdl->access_log_xfer		= NULL;
 	hdl->fib_max_size 	= CefC_Default_FibSize;
 	hdl->pit_max_size 	= CefC_Default_PitSize;
 	hdl->sk_type 		= CefC_Default_Sktype;
@@ -1255,7 +1268,7 @@ cefnetd_handle_create (
 		return (NULL);
 	}
 
-	/* Access log buffers (accumulation and transfer) */
+	/* Access log aggregation state and transfer handle */
 	if (hdl->access_log_f) {
 		if ((uint64_t) hdl->access_log_buf_size * hdl->access_log_name_max
 				> CefC_AccessLog_Max_NameMem) {
@@ -1268,7 +1281,8 @@ cefnetd_handle_create (
 			return (NULL);
 		}
 		hdl->access_log = cef_access_log_create (hdl->access_log_buf_size,
-			hdl->access_log_name_max, hdl->access_log_swap_pct);
+			hdl->access_log_name_max, hdl->access_log_snap_pct,
+			hdl->access_log_window, hdl->access_log_queue_len, cef_client_present_timeus_calc ());
 		if (hdl->access_log == NULL) {
 			cef_log_write (CefC_Log_Error,
 				"%s access log buffer allocation failed\n", __func__);
@@ -1276,9 +1290,22 @@ cefnetd_handle_create (
 			return (NULL);
 		}
 		cef_log_write (CefC_Log_Info,
-			"Access log buffers allocated: 2 x %u entries, Name area %llu bytes in total\n",
+			"Access log state allocated: %u entries, Name area %llu bytes in total "
+			"(window %u sec, up to %u snapshots queued)\n",
 			hdl->access_log_buf_size,
-			(unsigned long long) hdl->access_log_buf_size * hdl->access_log_name_max * 2);
+			(unsigned long long) hdl->access_log_buf_size * hdl->access_log_name_max,
+			hdl->access_log_window, hdl->access_log_queue_len);
+
+		/* The thread is started when the event loop runs (cefnetd_event_dispatch) */
+		hdl->access_log_xfer = cef_access_log_xfer_create (hdl->access_log, hdl->log_tag_name,
+			hdl->access_log_dest_depth, hdl->access_log_retry_max, hdl->access_log_jitter,
+			hdl->access_log_dest, hdl->access_log_dest_num);
+		if (hdl->access_log_xfer == NULL) {
+			cef_log_write (CefC_Log_Error,
+				"%s access log transfer allocation failed\n", __func__);
+			cefnetd_handle_destroy (hdl);
+			return (NULL);
+		}
 	}
 
 	hdl->app_rsp_msg = calloc(10, CefC_Max_Length);
@@ -1376,6 +1403,9 @@ cefnetd_handle_destroy (
 ) {
 	char sock_path[CefC_BufSiz_1KB];
 
+	/* Stops the transfer thread first: it talks to cefnetd through the local socket */
+	cef_access_log_xfer_stop (hdl->access_log_xfer);
+
 	/* destroy plugins 		*/
 	cef_tp_plugin_destroy (hdl->plugin_hdl.tp);
 	cef_plugin_destroy (&(hdl->plugin_hdl));
@@ -1458,6 +1488,9 @@ cefnetd_handle_destroy (
 		free(hdl->app_rsp_msg);
 	if ( hdl->log_tag_buf )
 		free(hdl->log_tag_buf);
+	/* The transfer thread must be joined before the access log is freed */
+	if ( hdl->access_log_xfer )
+		cef_access_log_xfer_destroy(hdl->access_log_xfer);
 	if ( hdl->access_log )
 		cef_access_log_destroy(hdl->access_log);
 	if ( hdl->My_Node_Name_TLV )
@@ -1493,6 +1526,12 @@ cefnetd_event_dispatch (
 	cef_log_write (CefC_Log_Info, "Running\n");
 	cefnetd_running_f = 1;
 
+	/* The transfer thread connects to this cefnetd through the local socket */
+	if (hdl->access_log_xfer != NULL &&
+		cef_access_log_xfer_start (hdl->access_log_xfer) < 0) {
+		cef_log_write (CefC_Log_Warn, "Access log transfer is not running.\n");
+	}
+
 	struct pollfd fds[CefC_Listen_Face_Max * 2];
 	CefC_Connection_Type fd_type[CefC_Listen_Face_Max * 2];
 	int faceids[CefC_Listen_Face_Max * 2];
@@ -1503,6 +1542,9 @@ cefnetd_event_dispatch (
 		/* Calculates the present time 						*/
 		nowt = cef_client_present_timeus_calc ();
 		hdl->nowtus = nowt;
+
+		/* Closes the access log window which has ended, before the packets are processed */
+		cef_access_log_tick (hdl->access_log, nowt);
 
 		/* Cleans PIT entries 		*/
 		cefnetd_pit_cleanup (hdl, nowt);
@@ -4050,11 +4092,10 @@ cefnetd_pit_lifetime_update_for_reflexive (
 ) {
 	CefT_Pit_Entry* pe = NULL;
 	CefT_Down_Faces* dface = NULL;
-	char uri[CefC_NAME_MAXLEN];
 	uint16_t tmp_chunk_num_f = pm->chunk_num_f;
 	uint16_t tmp_name_len = pm->name_len;
-	uchar_t tmp_name[CefC_Max_Length] = {};
 	uint64_t new_lifetime;
+	int x;
 
 	if (poh->lifetime_f ==  0) {
 		return;
@@ -4064,17 +4105,22 @@ cefnetd_pit_lifetime_update_for_reflexive (
 		/* Search t-PIT */
 		pe = cef_pit_entry_search_templete_pit (pit_handle, pm, poh, peer_faceid);
 	} else {
-		/* Search TI-PIT */
-		memcpy(tmp_name, pm->name, CefC_Max_Length);
+		/* Search TI-PIT: its Name ends before the chunk number */
+		for (x = 0 ; x + CefC_S_TLF <= tmp_name_len ; ) {
+			struct tlv_hdr* thdr = (struct tlv_hdr*) &pm->name[x];
+
+			if (ntohs (thdr->type) == CefC_T_CHUNK) {
+				pm->name_len = (uint16_t) x;
+				break;
+			}
+			x += CefC_S_TLF + ntohs (thdr->length);
+		}
 		pm->chunk_num_f = 0;
-		cef_frame_conversion_name_to_uri_without_chunknum (pm->name, pm->name_len, uri);
-		pm->name_len = cef_frame_conversion_uri_to_name (uri, pm->name);
 
 		pe = cef_pit_entry_search_with_chunk (pit_handle, pm, poh, pm_restr_info);
 
 		pm->chunk_num_f = tmp_chunk_num_f;
 		pm->name_len = tmp_name_len;
-		memcpy(pm->name, tmp_name, CefC_Max_Length);
 	}
 
 	if (pe) {
@@ -6167,6 +6213,25 @@ cefnetd_log_tag_lookup (
 	uint16_t i;
 	int best_result;
 
+	/*
+	 * The report of the access log is never tagged or recorded, whatever log_tag.yaml
+	 * says (a Data of such a Name is treated as "collect: false").
+	 */
+	if (cef_access_log_is_reserved_name (pm->name, pm->name_len)) {
+		return (CefC_LogTag_Disabled);
+	}
+#ifdef REFLEXIVE_FORWARDING
+	/*
+	 * A Reflexive Data (Name starting with the RNP) and a Trigger Data (Name containing
+	 * the RNP) are parts of a session such as the report itself.  The random RNP makes
+	 * a new Name for every session, which would match a wildcard of log_tag.yaml and
+	 * fill the access log.
+	 */
+	if (pm->rnp_pos >= 0) {
+		return (CefC_LogTag_Disabled);
+	}
+#endif // REFLEXIVE_FORWARDING
+
 	if (hdl->log_tag_content_num == 0 || pm->name_len > CefC_NAME_MAXLEN) {
 		return (CefC_LogTag_NoMatch);
 	}
@@ -6213,10 +6278,7 @@ cefnetd_log_tag_lookup_scan (
 	CefT_Netd_Handle* hdl,
 	CefT_CcnMsg_MsgBdy* pm
 ) {
-	/*
-	 * The conversion helper does no bounds checking. In the worst case every name byte is expanded to 2 hex characters, so the output is at most 2 * name_len plus the "ccnx:/" prefix and a few separators. The extra margin covers those.
-	 */
-	char uri[CefC_NAME_BUFSIZ + 16];
+	char uri[CefC_AccessLog_Uri_Max];		/* The conversion does not check the size	*/
 	uint16_t i;
 	int best_score = 0;						/* 0: none, wildcard: 1 + prefix length, exact: max */
 	int best_result = CefC_LogTag_NoMatch;
@@ -6256,7 +6318,8 @@ cefnetd_log_tag_lookup_scan (
 	(the Consumer side) in the access log buffer.
 	Such a Face gets the Data with the Log Tag of this router.  A Face which gets
 	the Log Tag of another router is not recorded, since another router records it.
-	The Name is recorded without the chunk number, and chunk 0 counts as a new access.
+	The Name is recorded without the chunk number, and every chunk is counted.
+	The Name of the access-log report is never recorded.
 ----------------------------------------------------------------------------------------*/
 static void
 cefnetd_access_log_record (
@@ -6270,7 +6333,6 @@ cefnetd_access_log_record (
 ) {
 	uint16_t own_len;
 	uint16_t name_len;
-	int new_access;
 	uint16_t i;
 
 	own_len = (uint16_t) strlen (hdl->log_tag_name);
@@ -6280,16 +6342,17 @@ cefnetd_access_log_record (
 
 	if (pm->chunk_num_f) {
 		name_len = pm->name_len - (CefC_S_Type + CefC_S_Length + CefC_S_ChunkNum);
-		new_access = (pm->chunk_num == 0);
 	} else {
 		name_len = pm->name_len;
-		new_access = 1;
+	}
+	if (cef_access_log_is_reserved_name (pm->name, name_len)) {
+		return;
 	}
 
 	for (i = 0; i < face_num; i++) {
 		if (tagged_ok[i] && tag_lens[i] == own_len && memcmp (tags[i], hdl->log_tag_name, own_len) == 0) {
 			cef_access_log_record (hdl->access_log, faceids[i],
-				pm->name, name_len, new_access, hdl->nowtus);
+				pm->name, name_len, hdl->nowtus);
 		}
 	}
 }
@@ -6331,15 +6394,26 @@ cefnetd_config_read (
 
 	/* Reads and records written values in the cefnetd's config file. */
 	while (fgets (buff, sizeof(buff)-1, fp) != NULL) {
+		int truncated_f;
+
 		buff[sizeof(buff)-1] = 0;
+		/* The line did not fit in the buffer (the last line may have no newline) */
+		truncated_f = (strchr (buff, '\n') == NULL && !feof (fp));
 
 		if (buff[0] == 0x23/* '#' */) {
 			continue;
 		}
 
-		res = cefnetd_trim_line_string (buff, pname, ws);
+		res = cefnetd_trim_line_string (buff, pname, sizeof (pname), ws);
 		if (res < 0) {
 			continue;
+		}
+
+		if (truncated_f && strcmp (pname, CefC_ParamName_AccessLogDest) == 0) {
+			cef_log_write (CefC_Log_Error,
+				"The line of %s is too long.\n", CefC_ParamName_AccessLogDest);
+			fclose (fp);
+			return (-1);
 		}
 
 		if (strcmp (pname, CefC_ParamName_PitSize) == 0) {
@@ -6397,15 +6471,77 @@ cefnetd_config_read (
 				return (-1);
 			}
 			hdl->access_log_name_max = (uint32_t) res;
-		} else if (strcmp (pname, CefC_ParamName_AccessLogSwapThresh) == 0) {
+		} else if (strcmp (pname, CefC_ParamName_AccessLogSnapThresh) == 0) {
 			res = atoi (ws);
 			if (res < 1 || res > 100) {
 				cef_log_write (CefC_Log_Error,
 					"%s must be between 1 and 100.\n",
-					CefC_ParamName_AccessLogSwapThresh);
+					CefC_ParamName_AccessLogSnapThresh);
 				return (-1);
 			}
-			hdl->access_log_swap_pct = (uint32_t) res;
+			hdl->access_log_snap_pct = (uint32_t) res;
+		} else if (strcmp (pname, CefC_ParamName_AccessLogWindow) == 0) {
+			res = atoi (ws);
+			if (res < CefC_AccessLog_Min_Window || res > CefC_AccessLog_Max_Window) {
+				cef_log_write (CefC_Log_Error,
+					"%s must be between %d and %d.\n", CefC_ParamName_AccessLogWindow,
+					CefC_AccessLog_Min_Window, CefC_AccessLog_Max_Window);
+				return (-1);
+			}
+			hdl->access_log_window = (uint32_t) res;
+		} else if (strcmp (pname, CefC_ParamName_AccessLogQueueLen) == 0) {
+			res = atoi (ws);
+			if (res < 1 || res > CefC_AccessLog_Max_QueueLen) {
+				cef_log_write (CefC_Log_Error,
+					"%s must be between 1 and %d.\n",
+					CefC_ParamName_AccessLogQueueLen, CefC_AccessLog_Max_QueueLen);
+				return (-1);
+			}
+			hdl->access_log_queue_len = (uint32_t) res;
+		} else if (strcmp (pname, CefC_ParamName_AccessLogDestDepth) == 0) {
+			res = atoi (ws);
+			if (res < 1 || res > CefC_AccessLog_Max_DestDepth) {
+				cef_log_write (CefC_Log_Error,
+					"%s must be between 1 and %d.\n",
+					CefC_ParamName_AccessLogDestDepth, CefC_AccessLog_Max_DestDepth);
+				return (-1);
+			}
+			hdl->access_log_dest_depth = (uint32_t) res;
+		} else if (strcmp (pname, CefC_ParamName_AccessLogRetryMax) == 0) {
+			res = cefnetd_config_uint_parse (ws, CefC_AccessLog_Max_RetryMax);
+			if (res < 0) {
+				cef_log_write (CefC_Log_Error,
+					"%s must be between 0 and %d.\n",
+					CefC_ParamName_AccessLogRetryMax, CefC_AccessLog_Max_RetryMax);
+				return (-1);
+			}
+			hdl->access_log_retry_max = (uint32_t) res;
+		} else if (strcmp (pname, CefC_ParamName_AccessLogJitter) == 0) {
+			res = cefnetd_config_uint_parse (ws, CefC_AccessLog_Max_Jitter);
+			if (res < 0) {
+				cef_log_write (CefC_Log_Error,
+					"%s must be between 0 and %d.\n",
+					CefC_ParamName_AccessLogJitter, CefC_AccessLog_Max_Jitter);
+				return (-1);
+			}
+			hdl->access_log_jitter = (uint32_t) res;
+		} else if (strcmp (pname, CefC_ParamName_AccessLogDest) == 0) {
+			if (hdl->access_log_dest_num >= CefC_AccessLog_Max_DestRules) {
+				cef_log_write (CefC_Log_Error,
+					"%s can be specified at most %d times.\n",
+					CefC_ParamName_AccessLogDest, CefC_AccessLog_Max_DestRules);
+				fclose (fp);
+				return (-1);
+			}
+			if (cef_access_log_dest_parse (ws,
+					&hdl->access_log_dest[hdl->access_log_dest_num]) < 0) {
+				cef_log_write (CefC_Log_Error,
+					"%s is malformed: %s (expected <ccnx:/prefix>,<ccnx:/.../_system/access-log/report | tcp://numeric-address:port>)\n",
+					CefC_ParamName_AccessLogDest, ws);
+				fclose (fp);
+				return (-1);
+			}
+			hdl->access_log_dest_num++;
 		} else if (strcmp (pname, CefC_ParamName_FibSize) == 0) {
 			res = atoi (ws);
 			if (res < 1) {
@@ -6862,10 +6998,29 @@ cefnetd_config_read (
 	return (1);
 }
 
+/*
+ * Converts a config value to an integer from 0 to max.  Unlike atoi, an empty or
+ * non-numeric value is an error and not 0.
+ */
+static int										/* Returns -1 if the value is invalid	*/
+cefnetd_config_uint_parse (
+	const char* value,
+	int max
+) {
+	char* end;
+	long v = strtol (value, &end, 10);
+
+	if (end == value || *end != '\0' || v < 0 || v > max) {
+		return (-1);
+	}
+	return ((int) v);
+}
+
 static int
 cefnetd_trim_line_string (
 	const char* p1, 							/* target string for trimming 			*/
 	char* p2,									/* name string after trimming			*/
+	size_t p2_size,								/* size of p2							*/
 	char* p3									/* value string after trimming			*/
 ) {
 	char ws[CefC_BufSiz_1KB];
@@ -6892,14 +7047,19 @@ cefnetd_trim_line_string (
 	wp = ws;
 
 	while (*wp) {
-		if (*wp == 0x3d /* '=' */) {
-			if (equal_f > 0) {
-				return (-1);
-			}
+		if (*wp == 0x3d /* '=' */ && equal_f < 0) {
 			equal_f = 1;
 			*rp = 0x00;
 			rp = p3;
+		} else if (*wp == 0x3d /* '=' */ &&
+				strcmp (p2, CefC_ParamName_AccessLogDest) != 0) {
+			/* Only ACCESS_LOG_DEST may have '=' in its value (a Name in URI form) */
+			return (-1);
 		} else {
+			/* A name which does not fit in p2 is not a parameter */
+			if (equal_f < 0 && (size_t) (rp - p2) >= p2_size - 1) {
+				return (-1);
+			}
 			*rp = *wp;
 			rp++;
 		}

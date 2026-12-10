@@ -152,12 +152,6 @@ static int
 cef_status_access_log_output (
 	CefT_Netd_Handle* hdl
 );
-static int
-cef_status_access_log_peek_cb (
-	void* arg,
-	const CefT_AccessLog_Buf* buf,
-	int is_active
-);
 #if ((defined CefC_CefnetdCache) && (defined CefC_Develop))
 /*--------------------------------------------------------------------------------------
 	Output LocalCache status
@@ -344,57 +338,50 @@ static int
 cef_status_access_log_output (
 	CefT_Netd_Handle* hdl
 ) {
+	CefT_AccessLog_Snapshot* snap;
 	char work_str[CefC_Max_Length];
-	int fret = 0;
+	char uri[CefC_AccessLog_Uri_Max];
+	char first[40];
+	char last[40];
+	uint32_t capacity = 0;
+	uint32_t queue_len = 0;
+	uint64_t skipped_long_name = 0;
+	uint32_t i;
+	int fret;
 
 	if (hdl->access_log == NULL) {
 		sprintf (work_str, "Access log is disabled (ENABLE_ACCESS_LOG=0)\n");
 		return (cef_status_add_output_to_rsp_buf (work_str));
 	}
-	cef_access_log_peek (hdl->access_log, cef_status_access_log_peek_cb, &fret);
-	return (fret);
-}
-
-/*--------------------------------------------------------------------------------------
-	Output one access log buffer (called with the access log mutex held)
-----------------------------------------------------------------------------------------*/
-static int
-cef_status_access_log_peek_cb (
-	void* arg,
-	const CefT_AccessLog_Buf* buf,
-	int is_active
-) {
-	int* fretp = (int*) arg;
-	char work_str[CefC_Max_Length];
-	char uri[CefC_NAME_BUFSIZ];
-	char first[40];
-	char last[40];
-	int32_t i;
+	/* Formats a copy: the access log mutex must not be held while formatting */
+	snap = cef_access_log_peek (hdl->access_log, &capacity, &queue_len, &skipped_long_name);
+	if (snap == NULL) {
+		sprintf (work_str, "Failed to copy the access log\n");
+		return (cef_status_add_output_to_rsp_buf (work_str));
+	}
 
 	snprintf (work_str, sizeof (work_str),
-		"Access Log (%s buffer) : %u/%u entries, evicted=%llu, skipped_long_name=%llu\n",
-		is_active ? "accumulation" : "transfer", buf->used, buf->capacity,
-		(unsigned long long) buf->evicted, (unsigned long long) buf->skipped_long_name);
-	if ((*fretp = cef_status_add_output_to_rsp_buf (work_str)) != 0) {
-		return (1);
-	}
-	if (buf->used == 0) {
-		return (0);
-	}
-	sprintf (work_str, "  Face  Accesses  Chunks  First                       Last                        Name\n");
-	if ((*fretp = cef_status_add_output_to_rsp_buf (work_str)) != 0) {
-		return (1);
+		"Access Log (open window) : window_id=%llu, %u/%u entries, last_revision=%u, queued_snapshots=%u, "
+		"evicted=%llu, skipped_long_name=%llu\n",
+		(unsigned long long) (snap->window_start / 1000000llu), snap->entry_num, capacity,
+		snap->revision, queue_len,
+		(unsigned long long) snap->evicted, (unsigned long long) skipped_long_name);
+	fret = cef_status_add_output_to_rsp_buf (work_str);
+
+	if (fret == 0 && snap->entry_num > 0) {
+		sprintf (work_str, "  Face  DataReturns  First                       Last                        Name\n");
+		fret = cef_status_add_output_to_rsp_buf (work_str);
 	}
 
 	/* From the oldest to the newest */
-	for (i = buf->lru_head; i != CefC_AccessLog_Idx_None; i = buf->entries[i].lru_next) {
-		const CefT_AccessLog_Entry* ent = &buf->entries[i];
+	for (i = 0; fret == 0 && i < snap->entry_num; i++) {
+		const CefT_AccessLog_SnapEntry* ent = &snap->entries[i];
 		time_t t;
 		struct tm tm_work;
 
 		memset (uri, 0, sizeof (uri));
 		if (cef_frame_conversion_name_to_uri (
-				(unsigned char*) &buf->names[(size_t) i * buf->name_max], ent->name_len, uri) < 0) {
+				&snap->names[ent->name_off], ent->name_len, uri) < 0) {
 			continue;
 		}
 		t = (time_t) (ent->first_ts / 1000000llu);
@@ -407,14 +394,14 @@ cef_status_access_log_peek_cb (
 		sprintf (last + strlen (last), ".%06u", (unsigned int) (ent->last_ts % 1000000llu));
 
 		snprintf (work_str, sizeof (work_str),
-			"  %-5u %-9llu %-7llu %-27s %-27s %s\n",
-			ent->faceid, (unsigned long long) ent->access_count,
-			(unsigned long long) ent->chunk_count, first, last, uri);
-		if ((*fretp = cef_status_add_output_to_rsp_buf (work_str)) != 0) {
-			return (1);
-		}
+			"  %-5u %-11llu %-27s %-27s %s\n",
+			ent->faceid, (unsigned long long) ent->data_return_count,
+			first, last, uri);
+		fret = cef_status_add_output_to_rsp_buf (work_str);
 	}
-	return (0);
+
+	cef_access_log_snapshot_free (snap);
+	return (fret);
 }
 
 /*--------------------------------------------------------------------------------------

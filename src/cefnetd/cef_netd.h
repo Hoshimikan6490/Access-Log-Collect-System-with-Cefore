@@ -69,6 +69,7 @@
 #include <cefore/cef_log.h>
 #include <cefore/cef_pthread.h>
 #include "cef_access_log.h"
+#include "cef_access_log_xfer.h"
 
 #include <cefore/cef_ccninfo.h>
 
@@ -228,9 +229,17 @@ typedef struct {
 	uint16_t		tx_queued_num;
 	/* Access log buffer (NULL if ENABLE_ACCESS_LOG is 0) */
 	CefT_AccessLog*	access_log;
-	uint32_t		access_log_buf_size;		/* Entries per buffer					*/
+	uint32_t		access_log_buf_size;		/* Entries of the aggregation state		*/
 	uint32_t		access_log_name_max;		/* Max bytes of a stored Name			*/
-	uint32_t		access_log_swap_pct;		/* Usage (%) which triggers a swap		*/
+	uint32_t		access_log_snap_pct;		/* Created entries (%) which trigger a snapshot	*/
+	uint32_t		access_log_window;			/* Window length (sec)					*/
+	uint32_t		access_log_queue_len;		/* Max snapshots in the transfer queue	*/
+	uint32_t		access_log_dest_depth;		/* Components of the Producer namespace	*/
+	uint32_t		access_log_retry_max;		/* Resends of the Trigger Interest		*/
+	uint32_t		access_log_jitter;			/* Max random send delay (sec)			*/
+	CefT_AccessLog_DestRule	access_log_dest[CefC_AccessLog_Max_DestRules];	/* ACCESS_LOG_DEST rules	*/
+	uint32_t		access_log_dest_num;
+	CefT_AccessLog_Xfer*	access_log_xfer;		/* Transfer thread (NULL if ENABLE_ACCESS_LOG is 0) */
 	uint16_t		log_tag_content_num;  /* Count of log tag contents */
 	CefT_LogTag_Content_Config log_tag_contents[CefC_LogTag_Content_Max]; /* Log tag contents */
 	CefT_LogTag_Cache_Entry log_tag_cache[CefC_LogTag_Cache_Size];	/* Lookup result cache (log_tag_contents is read once at start-up) */
