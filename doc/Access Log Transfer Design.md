@@ -2,7 +2,7 @@
 
 ## 1. Purpose and Scope
 
-This design covers collecting access-log aggregates at a router, selecting them for transfer by time or capacity, converting them to a report, and sending the report to a configured destination (normally the Producer). Processing after a report is received is out of scope, except for the merge rule in 2.3, which the receiver must follow for the numbers to be meaningful, and the estimated retrieval count derived from the merged values (also 2.3).
+This design covers collecting access-log aggregates at a router, selecting them for transfer by time or capacity, converting them to a report, and sending the report to a configured destination (normally the Producer). For the receiver, this design specifies only what it must do to accept reports (6.4), the merge rule it must follow for the numbers to be meaningful, and the estimated retrieval count derived from the merged values (both 2.3). How the receiver stores and presents the results is in [Access Log Receiver Design.md](<Access Log Receiver Design.md>).
 
 Transfer is best effort. The router attempts to send the report; it does not require an application-level receipt or storage confirmation. The only repetition is the bounded resend of the Trigger Interest in 6.2; a report is never sent again after its session has ended.
 
@@ -46,11 +46,13 @@ A capacity-triggered snapshot contains cumulative values from the beginning of i
 
 Entries can be evicted when the buffer is full, and an evicted key restarts from zero, so a later snapshot may hold a smaller value than an earlier one or lack a Name entirely. Therefore a receiver must **merge** reports and must not replace one with another:
 
-- Merge key: `(router_id, window_id, Contents Name)`.
+- Merge key: `(router_id, window_id, window_end, Contents Name)`. `window_end` keeps windows of different lengths (a changed `ACCESS_LOG_WINDOW`) apart.
 - `data_return_count` and `unique_face_count` are the maximum over all received parts and revisions; `first_event_ts` is the minimum and `last_event_ts` is the maximum.
 - A Name that is missing from later revisions keeps its earlier values.
 - Never add values from different revisions together.
 - Never discard a report because its `revision` is lower than one already seen. After a restart the revisions start again from 1.
+- `router_id` must be unique among all routers which report to the same receiver. Two routers with the same `LOG_TAG_NAME`, even on different paths, are merged by maximum and one of the counts is lost.
+- `unique_face_count` is the approximate number of terminals below one router in one window. It must not be added across windows, routers or Names.
 
 The result may undercount after an eviction or a restart, but never double counts.
 
@@ -62,7 +64,7 @@ The result may undercount after an eviction or a restart, but never double count
 2. Add up the merged `data_return_count` of the Contents Name over the windows (and routers) of interest.
 3. Divide the sum by the number of chunks of that content (end chunk number + 1), which the Producer knows from what it published.
 
-Divide only after adding up, because one retrieval may span two windows, and do not round. The result is an estimate: retransmitted Data raise it, an abandoned retrieval counts as a fraction, lost records (eviction, restart, unsent reports) lower it, and it is wrong if the content under the same Name is replaced by one of a different size.
+For a value over several windows or routers, divide only after adding up, because one retrieval may span two windows; do not round. The result is an estimate: retransmitted Data raise it, an abandoned retrieval counts as a fraction, lost records (eviction, restart, unsent reports) lower it, and it is wrong if the content under the same Name is replaced by one of a different size.
 
 ### 2.4 Reserved Report Name
 
@@ -158,6 +160,28 @@ To avoid every router sending at the same moment, the first Trigger Interest of 
 
 Use the same JSON format and parts. Open a connection for each window, destination, and revision, send each part prefixed with its length as a 4-byte network-byte-order integer, and close the connection. Connecting has a timeout of 3 seconds, and sending all parts of the connection has a time limit of 10 seconds. Do not wait for a response and do not retry.
 
+### 6.4 Receiver Requirements
+
+These follow from what the sender does. The receiver is not implemented yet; its design is [Access Log Receiver Design.md](<Access Log Receiver Design.md>).
+
+**Reflexive Forwarding**
+
+1. Register the exact report Name (`<namespace>/_system/access-log/report`) with the local cefnetd (`CefC_T_OPT_APP_REG`), one registration per namespace to serve.
+2. A Trigger Interest without a chunk number and with a new RNP starts a session. Send Reflexive Interests (RNP plus chunk number) from chunk 0. The number of parts is known only from `end_chunk_num` of the first Reflexive Data; Interests for chunks beyond it are not answered.
+3. Merge each part as it arrives (2.3). A part is valid on its own, so the parts of a session which does not complete are kept.
+4. Answer a Trigger Interest which has a chunk number, for an open session, with Trigger Data of the same chunk number, as `cefsubfile` does. It does not end the session.
+5. When all parts have arrived, send Trigger Data without a chunk number. Only this ends the session at the sender.
+6. Finish within the sender's resend limit. The limit is counted from the first Trigger Interest and progress does not reset it: with `ACCESS_LOG_TRIGGER_RETRY_MAX=8` the sender gives up about 10 seconds after the first one. Do not delay the Trigger Data by slow processing.
+7. Many routers close the same window at the same time, so serve many sessions concurrently and drop sessions which stay incomplete.
+8. A Trigger Data which is lost, or a Trigger Interest resent after the session ended, can make the sender log a failure or the receiver open the same session twice. Merging makes a repeated reception harmless.
+
+**TCP**
+
+1. Accept one connection per window and revision of a router. Read repeated frames of a 4-byte network-byte-order length followed by that many bytes of JSON, until the sender closes. No response is sent.
+2. The length is at most 4096. A connection may end in the middle of a frame; keep the complete parts received before it.
+
+**Both:** reports are not authenticated (section 9), so check the length, the JSON types and the Base64 Name before use. `final` may never arrive (best effort), so the receiver must not wait for it to make a window's values available.
+
 ## 7. Changes from the Earlier Implementation
 
 The implementation before this design also aggregated by Face-ID and Contents Name without the chunk number, but kept two buffers that were swapped when a threshold was reached, and had no windows and no transfer. It was replaced by one aggregation state plus snapshots and a queue: `access_count` was removed, the `chunk_count` counter became `data_return_count`, `cefstatus --accesslog` shows the open window, and the memory use of the aggregation state was halved.
@@ -183,6 +207,7 @@ Fixed in the code: part size (4096 bytes), TCP timeouts, Trigger Interest lifeti
 - **Scale of aggregation.** The state holds one entry per (Face, Name). Many Consumers or many Names exceed the buffer, entries are evicted, and the result is undercounted (2.3). `unique_face_count` is the number of Face entries still present.
 - **Capacity snapshots can fire often** on a busy router, since there is no minimum interval between them. The queue then discards capacity snapshots (4.2). With a short queue, a final snapshot that is waiting for its send delay can block the capacity snapshots of the next window.
 - **Receiver concurrency.** Many routers sending at once need a receiver that handles many sessions (`cefsubfile` handles 8). The random delay only spreads the load.
+- **Replicated receivers.** When several receivers register the same report Name, each gets only the reports which its routes bring to it, and the sender ends at the first Trigger Data. Their results are not combined.
 - **Report size.** At most about 2 MB (several hundred parts) per snapshot with the defaults; a slow path may not finish within the resend limit.
 - **A slow or unreachable destination** delays the following items of the queue by up to the resend limit each.
 - **Clock.** Windows follow the UTC wall clock; routers need synchronized clocks. A clock step discards or skips events.

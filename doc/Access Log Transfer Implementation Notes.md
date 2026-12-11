@@ -80,3 +80,17 @@ Why these, in short:
 7. The report Name is treated as `collect: false` even on a Producer that lists it in `log_tag.yaml` (2.4).
 8. `ACCESS_LOG_DEST` syntax (comma separator, malformed line stops start-up).
 9. No separate on/off switch for the transfer: `ENABLE_ACCESS_LOG=1` starts it.
+
+## 6. Receiver (Producer): code facts and open choices
+
+The requirements are in design 6.4. Facts behind them:
+
+- No tool in this repository can be the receiver as it is. `cefsubfile` accepts 8 sessions, writes the parts of a session back to back into one file without a separator, and writes a part only after all earlier parts have arrived. It is still the reference for the Reflexive Forwarding steps.
+- The sender sends the Trigger Interest with chunk number 0 every time after the first Reflexive Interest, and ignores Trigger Data which has a chunk number (`cef_access_log_send_icn`).
+- The repository links no JSON library (OpenSSL, already linked, can decode Base64).
+
+The receiver design is [Access Log Receiver Design.md](<Access Log Receiver Design.md>). Why some of its choices were made:
+
+- **Report address.** Announcing it to the routers (fetched by them, or embedded in Data) needs router changes and could be forged, so the existing `ACCESS_LOG_DEST` is used.
+- **Chunk counts.** Reporting them from the routers needs router and format changes, and `cefputfile` puts the End Chunk Number only on the last chunk. Fetching the content to find it would be costly and could be recorded as an access.
+- **Dropping a session by silence.** The sender's resend limit is configurable per router, while a live sender is heard from every second.
