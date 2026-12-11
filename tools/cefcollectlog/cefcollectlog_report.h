@@ -47,7 +47,7 @@ cef_collectlog_table_merge_part (
 );
 
 /*--------------------------------------------------------------------------------------
-	Prints the rows which changed since the last call, and the totals of their Names
+	Prints the rows which changed since the last call
 ----------------------------------------------------------------------------------------*/
 void
 cef_collectlog_table_print_changed (

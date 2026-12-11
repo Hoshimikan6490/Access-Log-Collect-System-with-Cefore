@@ -838,6 +838,7 @@ chunk_file_append (
 	uid_t euid = geteuid ();
 	gid_t egid = getegid ();
 	FILE* ofp;
+	int err;
 
 	/* The tool may be installed set-user-ID: the file is written as the real user */
 	if (setegid (getgid ()) != 0 || seteuid (getuid ()) != 0) {
@@ -845,11 +846,13 @@ chunk_file_append (
 		return;
 	}
 	ofp = fopen (path, "a");
-	if (ofp == NULL || fprintf (ofp, "%s,"FMTU64"\n", uri, chunk_num) < 0) {
-		printerr("cannot write %s (%s).\n", path, strerror (errno));
+	err = (ofp == NULL || fprintf (ofp, "%s,"FMTU64"\n", uri, chunk_num) < 0);
+	/* The line is buffered: a write error may appear only here */
+	if (ofp != NULL && fclose (ofp) != 0) {
+		err = 1;
 	}
-	if (ofp) {
-		fclose (ofp);
+	if (err) {
+		printerr("cannot write %s (%s).\n", path, strerror (errno));
 	}
 	if (seteuid (euid) != 0 || setegid (egid) != 0) {
 		printerr("cannot restore the privileges.\n");

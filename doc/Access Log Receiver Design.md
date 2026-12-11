@@ -76,6 +76,8 @@ The CSV files of `-f` are the only data the tool writes. The reports themselves 
 - One file holds the rows which were received first within one `CSV_ROTATE_INTERVAL`. The interval starts when the first such row arrives, and the file is named from that time in local time: `YYYY-MM-DD_hh-mm.csv`. No file is made while nothing arrives.
 - A later update of a row rewrites the file which holds the row, even an older one. So a row is in one file only.
 - The interval is counted from the time in the file name (to the minute).
+- A file is read back from its `name_tlv` column (the Base64 of the Name TLVs), not from the URI: a URI does not always convert back to the same Name.
+- A row which is found in two read files is kept in the newer one.
 - After a restart, files whose interval has not passed, or passed less than 10 minutes ago, are read back and continued. So a restart within the interval goes on in the same file. The whole file is rewritten from memory, which is why it has to be read first.
 - A file which cannot be read back (for example, edited by hand) is left as it is. A new file never overwrites an existing one: if its name is taken, it is named with the next free minute.
 - The directory is created if it is missing; its parent must exist.
@@ -105,11 +107,12 @@ A row is final (`1`) once a part of a final report (`final` true) contained it; 
 | first, last | UTC, ISO 8601 |
 | final | `1` if a final report contained the row, otherwise `0` (6.1) |
 | estimate | Estimated retrieval count (section 7), shown whenever it can be calculated, otherwise empty |
+| name_tlv | CSV only: Base64 of the Name TLVs |
 
-Each Contents Name also has a total row with only the sum of `data` over windows and routers and its estimate. In a CSV file it is the sum of the rows of that file. On the terminal it is the sum since the tool started, including the rows read back (section 5).
+There are no total rows: sums over windows and routers are left to the analysis of the results.
 
-- Terminal: a readable table. While running, the changed rows and their totals are printed when a session completes or is dropped. Reports are cumulative, so a row can appear again with larger values.
-- `-f`: CSV files with the same columns (section 5). The window, router, faces, first, last and final columns of a total row are empty.
+- Terminal: a readable table. While running, the changed rows are printed when a session completes or is dropped. Reports are cumulative, so a row can appear again with larger values.
+- `-f`: CSV files with the same columns (section 5).
 - No filtering by time or Name.
 
 ## 7. Estimated Retrieval Count
@@ -117,7 +120,7 @@ Each Contents Name also has a total row with only the sum of `data` over windows
 `data_return_count` divided by the number of chunks of the content, not rounded to a whole number (transfer design 2.3); it is shown with 3 decimals. It is calculated for every row whose content has a known number of chunks:
 
 - A row of one router and window uses the `data` of that row. It is only a guide, since one retrieval may span two windows and then counts as a fraction in each.
-- A total row divides its summed `data`. It does not add up the estimates of the rows.
+- For a value over several windows or routers, add up `data` before dividing (transfer design 2.3).
 
 Chunk file: one `<URI>,<number of chunks>` per line; lines starting with `#` are comments.
 
@@ -126,6 +129,7 @@ Chunk file: one `<URI>,<number of chunks>` per line; lines starting with `#` are
 - A URI matches a Contents Name exactly, compared as Name TLVs. For a Name listed twice, the last line wins.
 - The file is read again when the results are printed or saved.
 - A content which is not listed has an empty estimate.
+- A line is ignored if its URI has 2048 characters or more, or a component of 1024 or more.
 
 ## 8. Implementation
 

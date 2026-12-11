@@ -34,6 +34,11 @@
 #define CefC_CollectLog_NamePool		4096	/* Decoded Names of one part				*/
 #define CefC_CollectLog_Bucket_Init		1024	/* Power of 2								*/
 #define CefC_CollectLog_Uri_Max			(CefC_NAME_MAXLEN * 4)
+/* cef_frame_conversion_uri_to_name copies a hex segment into a buffer of this size	*/
+#define CefC_CollectLog_Seg_Max			1024
+/* Base64 of the longest Name, and the buffer which decoding it needs				*/
+#define CefC_CollectLog_B64_Max			((CefC_NAME_MAXLEN + 2) / 3 * 4)
+#define CefC_CollectLog_Dec_Max			(CefC_CollectLog_B64_Max / 4 * 3)
 #define CefC_CollectLog_Ts_Max			253402300800000000ULL	/* Year 10000 (us)			*/
 #define CefC_CollectLog_Time_Len		32
 /* A file is closed this long after the window end and the last update of its rows		*/
@@ -49,7 +54,6 @@ typedef struct _CefT_CollectLog_Name {
 	uint16_t		name_len;
 	unsigned char*	name;				/* Name TLVs									*/
 	char*			uri;
-	uint64_t		total_data;			/* Sum of data_return_count since the start		*/
 	uint64_t		chunks;				/* Number of chunks (0: unknown)				*/
 } CefT_CollectLog_Name;
 
@@ -285,22 +289,20 @@ name_is_valid (
 	return (x == name_len);
 }
 
-/* Decodes the Base64 Name into the pool of the part */
+/* Decodes a Base64 Name.  Returns the length of the Name TLVs, or -1 */
 static int
 name_decode (
-	CefT_CollectLog_Part* part,
 	const char* b64,
-	int b64_len,
-	CefT_CollectLog_Entry* e
+	size_t b64_len,
+	unsigned char* out,
+	size_t out_size
 ) {
-	unsigned char* out = &part->names[part->name_used];
 	int n;
 
-	if (b64_len <= 0 || b64_len % 4 != 0 ||
-		part->name_used + (uint32_t) (b64_len / 4 * 3) > sizeof (part->names)) {
+	if (b64_len == 0 || b64_len % 4 != 0 || b64_len / 4 * 3 > out_size) {
 		return (-1);
 	}
-	n = EVP_DecodeBlock (out, (const unsigned char*) b64, b64_len);
+	n = EVP_DecodeBlock (out, (const unsigned char*) b64, (int) b64_len);
 	if (n < 0) {
 		return (-1);
 	}
@@ -311,14 +313,7 @@ name_decode (
 	if (b64[b64_len - 2] == '=') {
 		n--;
 	}
-	if (!name_is_valid (out, (size_t) n)) {
-		return (-1);
-	}
-	e->name_off = part->name_used;
-	e->name_len = (uint16_t) n;
-	part->name_used += (uint32_t) n;
-
-	return (0);
+	return (name_is_valid (out, (size_t) n) ? n : -1);
 }
 
 static int
@@ -348,7 +343,15 @@ parse_entry (
 		switch (k) {
 		case 0:
 			res = js_string (js, b64, sizeof (b64));
-			res = (res < 0) ? -1 : name_decode (part, b64, res, e);
+			if (res >= 0) {
+				res = name_decode (b64, (size_t) res,
+					&part->names[part->name_used], sizeof (part->names) - part->name_used);
+			}
+			if (res >= 0) {
+				e->name_off = part->name_used;
+				e->name_len = (uint16_t) res;
+				part->name_used += (uint32_t) res;
+			}
 			break;
 		case 1:
 			res = js_uint (js, &e->faces);
@@ -793,6 +796,27 @@ row_get (
 	return (r);
 }
 
+/* Moves a row to another period, so that it is written to that file only */
+static int
+row_move (
+	CefT_CollectLog_Row* r,
+	CefT_CollectLog_Period* period
+) {
+	CefT_CollectLog_List* old = &r->period->rows;
+	size_t i = 0;
+
+	if (list_add (&period->rows, r) < 0) {
+		return (-1);
+	}
+	while (old->list[i] != r) {
+		i++;
+	}
+	old->list[i] = old->list[--old->num];
+	r->period = period;
+
+	return (0);
+}
+
 /* Merges one element: maximum of the counts, minimum and maximum of the times */
 static int
 row_merge (
@@ -816,7 +840,6 @@ row_merge (
 	}
 
 	if (e->data > r->data) {
-		name->total_data += e->data - r->data;
 		r->data = e->data;
 		changed = 1;
 	}
@@ -892,7 +915,8 @@ typedef struct {
 	uint64_t	window_start;
 	uint64_t	window_end;
 	char		router[CefC_Max_Log_Tag_Size + 1];
-	char		uri[CefC_CollectLog_Uri_Max];
+	unsigned char	name[CefC_CollectLog_Dec_Max];
+	int			name_len;
 	uint64_t	data;
 	uint64_t	faces;
 	uint64_t	first_ts;
@@ -900,7 +924,7 @@ typedef struct {
 	int			final;
 } CefT_CollectLog_Line;
 
-/* The reverse of csv_field, followed by a comma */
+/* The reverse of csv_field, followed by a comma.  With out == NULL the field is skipped */
 static int
 csv_read_text (
 	const char** p,
@@ -920,15 +944,19 @@ csv_read_text (
 			}
 			s++;
 		}
-		if (*s == '\0' || n + 1 >= out_size) {
+		if (*s == '\0' || (out != NULL && n + 1 >= out_size)) {
 			return (-1);
 		}
-		out[n++] = *s;
+		if (out != NULL) {
+			out[n++] = *s;
+		}
 	}
 	if (s[1] != ',') {
 		return (-1);
 	}
-	out[n] = '\0';
+	if (out != NULL) {
+		out[n] = '\0';
+	}
 	*p = s + 2;
 
 	return (0);
@@ -972,7 +1000,7 @@ csv_read_line (
 	if (csv_read_time (&s, &l->window_start) < 0 ||
 		csv_read_time (&s, &l->window_end) < 0 ||
 		csv_read_text (&s, l->router, sizeof (l->router)) < 0 ||
-		csv_read_text (&s, l->uri, sizeof (l->uri)) < 0 ||
+		csv_read_text (&s, NULL, 0) < 0 ||		/* The URI is only for the reader */
 		sscanf (s, "%llu,%llu,%n", &data, &faces, &len) != 2 || len == 0) {
 		return (-1);
 	}
@@ -985,7 +1013,14 @@ csv_read_line (
 	}
 	l->final = (s[0] == '1');
 
-	return (0);
+	/* The Name is made from its TLVs, which follow the estimate */
+	s = strchr (s + 2, ',');
+	if (s == NULL) {
+		return (-1);
+	}
+	l->name_len = name_decode (s + 1, strlen (s + 1), l->name, sizeof (l->name));
+
+	return ((l->name_len < 0) ? -1 : 0);
 }
 
 /* Reads the rows of one file.  With period == NULL the file is only checked */
@@ -997,25 +1032,23 @@ csv_read_file (
 	uint64_t now_us
 ) {
 	CefT_CollectLog_Line* l;
-	unsigned char* name;
 	char* line = NULL;
 	size_t cap = 0;
 	int header = 1;
 	int res = 0;
 
 	l = (CefT_CollectLog_Line*) malloc (sizeof (*l));
-	name = (unsigned char*) malloc (CefC_Max_Length);
-	if (l == NULL || name == NULL) {
+	if (l == NULL) {
 		res = -2;
 	}
 	while (res == 0 && getline (&line, &cap, fp) > 0) {
 		CefT_CollectLog_Name* n;
 		CefT_CollectLog_Row* r;
-		int len, created;
+		int created;
 
 		line[strcspn (line, "\r\n")] = '\0';
-		/* The header and the total rows are made again when the file is written */
-		if (header || strncmp (line, ",,,", 3) == 0) {
+		/* The header is made again when the file is written */
+		if (header) {
 			header = 0;
 			continue;
 		}
@@ -1023,23 +1056,18 @@ csv_read_file (
 			res = -1;
 			break;
 		}
-		len = cef_frame_conversion_uri_to_name (l->uri, name);
-		if (len <= 0 || !name_is_valid (name, (size_t) len)) {
-			res = -1;
-			break;
-		}
 		if (period == NULL) {
 			continue;
 		}
-		n = name_get (tbl, name, (uint16_t) len);
+		n = name_get (tbl, l->name, (uint16_t) l->name_len);
 		r = (n == NULL) ? NULL : row_get (tbl, n, l->router,
 			l->window_start, l->window_end, period, now_us, &created);
-		if (r == NULL) {
+		/* Also in an older file: the newer file takes the row over */
+		if (r == NULL || (r->period != period && row_move (r, period) < 0)) {
 			res = -2;
 			break;
 		}
 		if (l->data > r->data) {
-			n->total_data += l->data - r->data;
 			r->data = l->data;
 		}
 		if (l->faces > r->faces) {
@@ -1053,12 +1081,16 @@ csv_read_file (
 		}
 		r->final |= l->final;
 		r->updated_us = now_us;
+		/* The older file had larger values: this file has to be written again */
+		if (r->data > l->data || r->faces > l->faces || r->first_ts < l->first_ts ||
+			r->last_ts > l->last_ts || r->final > l->final) {
+			period->dirty = 1;
+		}
 	}
 	if (res == 0 && ferror (fp)) {
 		res = -1;
 	}
 	free (line);
-	free (name);
 	free (l);
 
 	return (res);
@@ -1158,6 +1190,25 @@ cef_collectlog_table_csv_load (
  Output
  ****************************************************************************************/
 
+/* cef_frame_conversion_uri_to_name does not check these lengths itself */
+static int
+uri_fits (
+	const char* uri
+) {
+	if (strlen (uri) >= CefC_NAME_BUFSIZ) {
+		return (0);
+	}
+	while (*uri != '\0') {
+		size_t seg = strcspn (uri, "/");
+
+		if (seg >= CefC_CollectLog_Seg_Max) {
+			return (0);
+		}
+		uri += seg + (uri[seg] == '/');
+	}
+	return (1);
+}
+
 /* Reads <URI>,<number of chunks> lines and sets the number of chunks of the Names */
 static void
 chunk_file_load (
@@ -1202,7 +1253,7 @@ chunk_file_load (
 		}
 		*comma = '\0';
 		chunks = strtoull (comma + 1, &endp, 10);
-		if (*endp != '\0' || chunks == 0) {
+		if (*endp != '\0' || chunks == 0 || !uri_fits (line)) {
 			continue;
 		}
 		len = cef_frame_conversion_uri_to_name (line, name);
@@ -1299,20 +1350,19 @@ row_cmp (
 	return strcmp (ra->router, rb->router);
 }
 
-/* Writes the rows, each Name followed by its total, as a table or as CSV */
+/* Writes the rows in the order of the Names, as a table or as CSV */
 static void
 rows_write (
 	FILE* fp,
 	CefT_CollectLog_List* l,
 	int csv
 ) {
-	uint64_t total = 0;
 	size_t i;
 
 	qsort (l->list, l->num, sizeof (l->list[0]), row_cmp);
 
 	if (csv) {
-		fprintf (fp, "window_start,window_end,router,name,data,faces,first,last,final,estimate\n");
+		fprintf (fp, "window_start,window_end,router,name,data,faces,first,last,final,estimate,name_tlv\n");
 	} else {
 		fprintf (fp, "%-20s %-20s %-20s %10s %6s %-20s %-20s %5s %10s %s\n",
 			"window_start", "window_end", "router", "data", "faces",
@@ -1327,6 +1377,7 @@ rows_write (
 		char last[CefC_CollectLog_Time_Len];
 		char router[CefC_Max_Log_Tag_Size + 1];
 		char est[64];
+		char b64[CefC_CollectLog_B64_Max + 1];
 
 		format_time (r->window_start, start);
 		format_time (r->window_end, end);
@@ -1340,35 +1391,16 @@ rows_write (
 			csv_field (fp, router);
 			fputc (',', fp);
 			csv_field (fp, n->uri);
-			fprintf (fp, ",%llu,%llu,%s,%s,%d,%s\n",
+			EVP_EncodeBlock ((unsigned char*) b64, n->name, n->name_len);
+			fprintf (fp, ",%llu,%llu,%s,%s,%d,%s,%s\n",
 				(unsigned long long) r->data, (unsigned long long) r->faces,
-				first, last, r->final, est);
+				first, last, r->final, est, b64);
 		} else {
 			fprintf (fp, "%-20s %-20s %-20s %10llu %6llu %-20s %-20s %5d %10s %s\n",
 				start, end, router,
 				(unsigned long long) r->data, (unsigned long long) r->faces,
 				first, last, r->final, est, n->uri);
 		}
-
-		/* The total of the Name after its last row: of this file, or of all since the start */
-		total += r->data;
-		if (i + 1 < l->num && l->list[i + 1]->name == n) {
-			continue;
-		}
-		if (!csv) {
-			total = n->total_data;
-		}
-		format_estimate (total, n->chunks, est, sizeof (est));
-		if (csv) {
-			fprintf (fp, ",,,");
-			csv_field (fp, n->uri);
-			fprintf (fp, ",%llu,,,,,%s\n", (unsigned long long) total, est);
-		} else {
-			fprintf (fp, "%-20s %-20s %-20s %10llu %6s %-20s %-20s %5s %10s %s\n",
-				"total", "-", "-", (unsigned long long) total, "-",
-				"-", "-", "-", est, n->uri);
-		}
-		total = 0;
 	}
 }
 
