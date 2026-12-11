@@ -2,7 +2,7 @@
 
 ## 1. Purpose and Scope
 
-`cefcollectlog` runs on the Producer side, receives the access-log reports sent by the routers, merges them and shows the results. It is not implemented yet.
+`cefcollectlog` runs on the Producer side, receives the access-log reports sent by the routers, merges them and shows the results. It is implemented in `tools/cefcollectlog/`, except for TCP.
 
 The sender, the report format and the rules the numbers depend on are in [Access Log Transfer Design.md](<Access Log Transfer Design.md>) ("the transfer design"). This document does not repeat the report format (transfer design 6.1).
 
@@ -12,18 +12,28 @@ The sender, the report format and the rules the numbers depend on are in [Access
 
 ## 2. Form and Command Line
 
-A resident tool in C under `tools/cefcollectlog/`, using `libcefore`. It runs in the foreground and stops on Ctrl+C. It has no configuration file and no new library dependency.
+A resident tool in C under `tools/cefcollectlog/`, using `libcefore`. It runs in the foreground and stops on Ctrl+C (or SIGTERM). It has no new library dependency.
 
-`cefcollectlog uri... [-o data_file] [-f result_file] [-m chunk_file] [-r] [-d config_file_dir] [-p port_num]`
+`cefcollectlog uri... [-f [result_dir]] [-m chunk_file] [-d config_file_dir] [-p port_num]`
 
 | Argument | Meaning | Default |
 | --- | --- | --- |
-| `uri` | What to receive; repeatable. A namespace (`ccnx:/ProducerA`) gets `/_system/access-log/report` appended. A URI which already contains these components is used as the report Name. | required, except with `-r` |
-| `-o` | File of the received parts (section 5). | `~/cefcollectlog.jsonl` |
-| `-f` | Also saves the results as CSV (section 6). | not saved |
-| `-m` | File of the chunk counts (section 7). | `~/cefcollectlog_chunks.csv` |
-| `-r` | Reads the data file, prints the results and exits. cefnetd is not needed. | off |
+| `uri` | What to receive; repeatable. A namespace (`ccnx:/ProducerA`) gets `/_system/access-log/report` appended. A URI which already contains these components is used as the report Name. | required |
+| `-f` | Also saves the results as CSV files (section 5). The directory is optional: the next argument is taken as it unless it starts with `-` or contains `:/`. | not saved |
+| `-m` | File of the chunk counts (section 7). | `CHUNK_FILE` |
 | `-d`, `-p` | Same as the other Cefore tools. | |
+
+Like the other tools it is installed set-user-ID, so that it can connect to cefnetd. It drops these rights right after connecting: every file is read and written as the user who started it. Messages go to standard error and results to standard output.
+
+### 2.1 Configuration File
+
+`cefcollectlog.conf` in the Cefore configuration directory (the one `-d` selects), with `KEY=VALUE` lines as in `cefnetd.conf`. The command line overrides it. Without the file the defaults are used. A leading `~/` is `$HOME`.
+
+| Key | Meaning | Default |
+| --- | --- | --- |
+| `CHUNK_FILE` | File of the chunk counts. | `~/cefcollectlog_chunks.csv` |
+| `CSV_DIR` | Directory used by `-f` without a directory. | `~/AccessLog` |
+| `CSV_ROTATE_INTERVAL` | Seconds after which a new CSV file is started; 60 to 2592000. | `3600` |
 
 ## 3. Receiving Address
 
@@ -61,11 +71,17 @@ Names outside the receiver's namespaces are accepted: a manual rule can send any
 
 ## 5. Storage
 
-- Every accepted part is appended to the data file as it was received, one part per line (JSON Lines).
-- A part is written when it arrives. The file is synchronized (`fsync`) before the Trigger Data is sent and when a session is dropped. So the data of every session reported as complete to the sender survives a crash of the receiver machine.
-- At start, the file is read and merged again. A broken last line is skipped with a warning.
-- The file is not split and nothing is deleted automatically.
-- One data file is used by one running receiver.
+The CSV files of `-f` are the only data the tool writes. The reports themselves are not stored. Without `-f` nothing is written, and the results exist only in the terminal output.
+
+- One file holds the rows which were received first within one `CSV_ROTATE_INTERVAL`. The interval starts when the first such row arrives, and the file is named from that time in local time: `YYYY-MM-DD_hh-mm.csv`. No file is made while nothing arrives.
+- A later update of a row rewrites the file which holds the row, even an older one. So a row is in one file only.
+- The interval is counted from the time in the file name (to the minute).
+- After a restart, files whose interval has not passed, or passed less than 10 minutes ago, are read back and continued. So a restart within the interval goes on in the same file. The whole file is rewritten from memory, which is why it has to be read first.
+- A file which cannot be read back (for example, edited by hand) is left as it is. A new file never overwrites an existing one: if its name is taken, it is named with the next free minute.
+- The directory is created if it is missing; its parent must exist.
+- A file is replaced as a whole when a session completes or is dropped, and when the tool stops. It is synchronized (`fsync`) before the Trigger Data is sent, so the data of every session reported as complete to the sender survives a crash of the receiver machine. If a file cannot be written, no Trigger Data is sent.
+- Rows are freed from memory when their file's interval has passed and, for every row of the file, 10 minutes have passed since its window end and its last update. A report arriving after that makes a new row in the current file.
+- One directory is used by one running receiver.
 
 ## 6. Merge and Output
 
@@ -87,39 +103,44 @@ One row is `(router_id, window_start, window_end, Contents Name)`. All parts and
 | first, last | UTC, ISO 8601 |
 | estimate | Estimated retrieval count (section 7), shown whenever it can be calculated, otherwise empty |
 
-Each Contents Name also has a total row with only the sum of `data` over all windows and routers and its estimate.
+Each Contents Name also has a total row with only the sum of `data` over windows and routers and its estimate. In a CSV file it is the sum of the rows of that file. On the terminal it is the sum since the tool started, including the rows read back (section 5).
 
 - Terminal: a readable table. While running, the changed rows and their totals are printed when a session completes or is dropped. Reports are cumulative, so a row can appear again with larger values.
-- `-f`: CSV with the same columns. The file is rewritten with the current merged results on each change; the router and window columns of a total row are empty.
-- `-r`: prints all rows from the data file (and writes `-f` if given).
+- `-f`: CSV files with the same columns (section 5). The window, router, faces, first and last columns of a total row are empty.
 - No filtering by time or Name.
 
 ## 7. Estimated Retrieval Count
 
-`data_return_count` divided by the number of chunks of the content, not rounded (transfer design 2.3). It is calculated for every row whose content has a known number of chunks:
+`data_return_count` divided by the number of chunks of the content, not rounded to a whole number (transfer design 2.3); it is shown with 3 decimals. It is calculated for every row whose content has a known number of chunks:
 
 - A row of one router and window uses the `data` of that row. It is only a guide, since one retrieval may span two windows and then counts as a fraction in each.
-- A total row divides the summed `data`. It does not add up the estimates of the rows.
+- A total row divides its summed `data`. It does not add up the estimates of the rows.
 
 Chunk file: one `<URI>,<number of chunks>` per line; lines starting with `#` are comments.
 
 - With the new option `-m chunk_file`, `cefputfile` appends a line to that file when it has published a file completely. Without the option it writes nothing. To be read by default, give it `~/cefcollectlog_chunks.csv`. This change to `cefputfile` is part of the implementation.
 - Lines can be added by hand, which is needed for contents published by other applications. If the publisher is on another machine, copy the lines to the receiver.
 - A URI matches a Contents Name exactly, compared as Name TLVs. For a Name listed twice, the last line wins.
-- The file is read again when the results are printed.
+- The file is read again when the results are printed or saved.
 - A content which is not listed has an empty estimate.
 
-## 8. Work Items for the Implementation
+## 8. Implementation
 
-1. `tools/cefcollectlog/` (source and `Makefile.am`), `tools/Makefile.am` and `configure.ac`. The user regenerates `configure` and `Makefile.in`. The tool needs `REFLEXIVE_FORWARDING`.
-2. A small parser for the fixed report format.
-3. The `-m` option of `cefputfile`.
-4. `doc/Tools.md` and `CLAUDE.md`.
+| File | Content |
+| --- | --- |
+| `tools/cefcollectlog/cefcollectlog.c` | Command line, configuration file, Reflexive Forwarding sessions |
+| `tools/cefcollectlog/cefcollectlog_report.c` / `.h` | Parser of the report, merge, chunk file, table and CSV files |
+| `config/cefcollectlog.conf.def` | Template of the configuration file |
+| `tools/cefputfile/cefputfile.c` | The `-m` option |
+
+`configure.ac` and `tools/Makefile.am` list the new directory; `configure` and `Makefile.in` have to be regenerated. The tool needs `REFLEXIVE_FORWARDING`.
 
 ## 9. Limitations
 
 - Reports are not authenticated, so anyone can forge them.
 - Lost reports are not sent again (transfer design 1).
 - The estimate is wrong if the content under a Name is replaced by one with a different number of chunks.
-- All rows are kept in memory and the data file only grows.
+- Without `-f`, results are lost when the tool stops and the terminal output is gone.
+- Older files are not read back. A row which is updated after a restart, and whose file is older than that, appears again in the new file, so rows of the same window, router and Name in two files must not be added: the newer one replaces the older.
+- A file is rewritten at every session. With very many rows in one file this delays the sessions; a shorter interval reduces it. Old files are never deleted.
 - TCP reports are not received yet.

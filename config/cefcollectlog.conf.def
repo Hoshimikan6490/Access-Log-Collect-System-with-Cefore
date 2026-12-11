@@ -1,0 +1,26 @@
+#
+# cefcollectlog.conf
+#
+# Settings of cefcollectlog, the receiver of the access log reports.
+# A line is KEY=VALUE. A leading "~/" is the home directory of the user who runs
+# the tool. Command line arguments override these values.
+#
+
+#
+# File of <URI>,<number of chunks>, used for the estimated retrieval count.
+# "-m" overrides this value.
+#
+#CHUNK_FILE=~/cefcollectlog_chunks.csv
+
+#
+# Directory of the CSV files. They are written only when "-f" is specified.
+# "-f <directory>" overrides this value.
+#
+#CSV_DIR=~/AccessLog
+
+#
+# Interval (seconds) after which a new CSV file is started.
+# This value must be greater than or equal to 60 and less than or equal to
+# 2592000 (30 days).
+#
+#CSV_ROTATE_INTERVAL=3600

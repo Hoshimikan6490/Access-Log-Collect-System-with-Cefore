@@ -40,6 +40,8 @@
 #include <stdlib.h>
 #include <stdarg.h>
 #include <errno.h>
+#include <string.h>
+#include <unistd.h>
 #include <signal.h>
 #include <limits.h>
 #include <sys/time.h>
@@ -98,6 +100,12 @@ static void
 print_usage (
     FILE* ofp
 );
+static void
+chunk_file_append (
+	const char* path,
+	const char* uri,
+	uint64_t chunk_num
+);
 
 int bnum = 0;
 #if 1 //+++++@@@@@ DUMMY FILE
@@ -120,6 +128,7 @@ int main (
 	struct stat statBuf;
 
 	char filename[1024];
+	const char* chunk_file = NULL;
 	FILE* fp;
 	double interval;
 	long interval_us;
@@ -364,6 +373,19 @@ int main (
 			work_arg = argv[i + 1];
 			port_num = atoi (work_arg);
 			port_num_f++;
+			i++;
+		} else if (strcmp (work_arg, "-m") == 0) {
+			if (chunk_file) {
+				printerr("[-m] is duplicated.\n");
+				USAGE;
+				return (-1);
+			}
+			if (i + 1 == argc) {
+				printerr("[-m] has no parameter.\n");
+				USAGE;
+				return (-1);
+			}
+			chunk_file = argv[i + 1];
 			i++;
 		} else if (strcmp (work_arg, "-v") == 0) {
 			if (valid_f) {
@@ -795,8 +817,43 @@ int main (
 		free (work_buff);
 	}
 
+	/* Only for a file which was published completely */
+	if (chunk_file && seqnum > 0 && stat_send_bytes == (uint64_t) statBuf.st_size) {
+		chunk_file_append (chunk_file, uri, seqnum);
+	}
+
 	post_process (stdout);
 	exit (0);
+}
+
+/*--------------------------------------------------------------------------------------
+	Appends <URI>,<number of chunks> for cefcollectlog
+----------------------------------------------------------------------------------------*/
+static void
+chunk_file_append (
+	const char* path,
+	const char* uri,
+	uint64_t chunk_num
+) {
+	uid_t euid = geteuid ();
+	gid_t egid = getegid ();
+	FILE* ofp;
+
+	/* The tool may be installed set-user-ID: the file is written as the real user */
+	if (setegid (getgid ()) != 0 || seteuid (getuid ()) != 0) {
+		printerr("cannot drop the privileges, %s is not written.\n", path);
+		return;
+	}
+	ofp = fopen (path, "a");
+	if (ofp == NULL || fprintf (ofp, "%s,"FMTU64"\n", uri, chunk_num) < 0) {
+		printerr("cannot write %s (%s).\n", path, strerror (errno));
+	}
+	if (ofp) {
+		fclose (ofp);
+	}
+	if (seteuid (euid) != 0 || setegid (egid) != 0) {
+		printerr("cannot restore the privileges.\n");
+	}
 }
 
 static void
@@ -806,7 +863,7 @@ print_usage (
 
 	fprintf (ofp, "\nUsage: cefputfile\n");
 	fprintf (ofp, "  cefputfile uri -f path [-r rate] [-b block_size] [-e expiry] "
-						  "[-t cache_time] [-v valid_algo] [-d config_file_dir] [-p port_num] \n\n");
+						  "[-t cache_time] [-v valid_algo] [-m chunk_file] [-d config_file_dir] [-p port_num] \n\n");
 	fprintf (ofp, "  uri              Specify the URI.\n");
 	fprintf (ofp, "  path             Specify the file path of output. \n");
 	fprintf (ofp, "  rate             Transfer rate to cefnetd (Mbps)\n");
@@ -814,6 +871,7 @@ print_usage (
 	fprintf (ofp, "  expiry           Specifies the lifetime (seconds) of the Content Object.\n");
 	fprintf (ofp, "  cache_time       Specifies the period (seconds) after which Content Objects are cached before they are deleted.\n");
 	fprintf (ofp, "  valid_algo       Specify the validation algorithm (" CefC_ValidTypeStr_CRC32C " or " CefC_ValidTypeStr_RSA256 ")\n");
+	fprintf (ofp, "  chunk_file       Appends <URI>,<number of chunks> for cefcollectlog after publishing.\n");
 	fprintf (ofp, "  config_file_dir  Configure file directory\n");
 	fprintf (ofp, "  port_num         Port Number\n\n");
 }

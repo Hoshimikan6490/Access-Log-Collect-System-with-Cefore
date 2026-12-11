@@ -162,7 +162,7 @@ Use the same JSON format and parts. Open a connection for each window, destinati
 
 ### 6.4 Receiver Requirements
 
-These follow from what the sender does. The receiver is not implemented yet; its design is [Access Log Receiver Design.md](<Access Log Receiver Design.md>).
+These follow from what the sender does. The receiver is `cefcollectlog` (TCP is not received yet); its design is [Access Log Receiver Design.md](<Access Log Receiver Design.md>).
 
 **Reflexive Forwarding**
 

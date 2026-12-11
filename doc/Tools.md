@@ -6,7 +6,7 @@ The following is a summary the tools in the Cefore package. If cefnetd is launch
 
 cefputfile is a tool that converts a specified file into a content object with a specified URI and transfers the file to  cefnetd.
 
-`cefputfile uri -f path [-b block_size] [-r rate] [-e expiry] [-t cache_time] [-d config_file_dir] [-p port_num] [-v valid_algo]`
+`cefputfile uri -f path [-b block_size] [-r rate] [-e expiry] [-t cache_time] [-m chunk_file] [-d config_file_dir] [-p port_num] [-v valid_algo]`
 
 If the "-f" option is omitted, the last name of the specified URI becomes the input file name. For example, "cefputfile ccnx:/foo/bar/a.txt" has the same effect as the command with "-f a.txt" in the current directory where the cefputfile is executed.
 
@@ -19,6 +19,7 @@ If the "-f" option is omitted, the last name of the specified URI becomes the in
 | expiry | Lifetime (s) of Content Object. Long value may improve the hit ratio, but it increases the risk of retaining outdated content objects. <br>Range: 1 <= expiry <= 86400 (default: 3600) |
 | cache_time | Recommended cache time (RCT) (s) of the ContentObject packet for intermediate routers. <br>Range: 1 <= cache_time <= 65535 (default: 300) |
 | valid_alg  | Validation algorithm used for the message. If no validation algorithm specified, validation will not be performed. In this version, validation algorithm must be either rsa-sha256 or crc32c. |
+| chunk_file | With `-m`, a line `URI,number of chunks` is appended to this file after the content has been published completely. `cefcollectlog` reads it (its default is `~/cefcollectlog_chunks.csv`). |
 
 
 ## 2. cefgetfile
@@ -160,3 +161,24 @@ The "-f path" option specifies the name of the file to be pushed. It is a mandat
 | lifetime   | Specify the lifetime (s) of Trigger Interest. <br>Range: 0 <= lifetime <= 64 (default: 3) |
 | retry_limit| Maximum number of transmitted Trigger Interests to extend t-PIT lifetime. <br>Range: 0 <= retry_limit <= 65535 (default: unlimited) |
 | valid_alg  | Validation algorithm used for the message. If no validation algorithm specified, validation will not be performed. In this version, validation algorithm must be either rsa-sha256 or crc32c. |
+
+## 9. cefcollectlog
+
+cefcollectlog receives the access log reports which the routers send by Reflexive Forwarding, shows the merged results, and can save them as CSV files. Run it on the Producer side. To exit, press Ctrl + C. See [Access Log Receiver Design.md](<Access Log Receiver Design.md>).
+
+`cefcollectlog uri... [-f [result_dir]] [-m chunk_file] [-d config_file_dir] [-p port_num]`
+
+| Parameter   | Description                                                   |
+| ----------- | ------------------------------------------------------------- |
+| uri         | Producer namespace (e.g. `ccnx:/ProducerA`), or a report Name containing `/_system/access-log/report`. Can be repeated. |
+| result_dir  | With `-f`, the results are saved as CSV files `YYYY-MM-DD_hh-mm.csv` in this directory (default: `~/AccessLog`). A new file is started every hour. |
+| chunk_file  | File of `URI,number of chunks`, used for the estimated retrieval count (default: `~/cefcollectlog_chunks.csv`). |
+
+The columns are the window, the router (`LOG_TAG_NAME`), the number of Data returned, the number of Faces (an approximation of the number of terminals below the router; do not add it up), the first and last access, the estimated retrieval count and the Name. A "total" row follows the rows of each Name.
+
+Without `-f` nothing is saved. `cefcollectlog.conf` in the Cefore configuration directory sets `CHUNK_FILE`, `CSV_DIR` and `CSV_ROTATE_INTERVAL` (seconds, default 3600).
+
+```
+cefputfile ccnx:/ProducerA/videoA -f videoA -m ~/cefcollectlog_chunks.csv
+cefcollectlog ccnx:/ProducerA -f
+```

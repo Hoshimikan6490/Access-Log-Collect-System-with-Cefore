@@ -1,0 +1,1498 @@
+/*
+ * cefcollectlog_report.c
+ *
+ * Parses the access log report parts, merges them and shows the results.
+ * See "doc/Access Log Receiver Design.md" and, for the report format,
+ * "doc/Access Log Transfer Design.md" 6.1.
+ */
+
+/****************************************************************************************
+ Include Files
+ ****************************************************************************************/
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <errno.h>
+#include <limits.h>
+#include <time.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <openssl/evp.h>
+
+#include <cefore/cef_define.h>
+#include <cefore/cef_frame.h>
+
+#include "cefcollectlog_report.h"
+
+/****************************************************************************************
+ Macros
+ ****************************************************************************************/
+
+#define CefC_CollectLog_Entry_Max		64		/* Max "contents" elements of one part		*/
+#define CefC_CollectLog_NamePool		4096	/* Decoded Names of one part				*/
+#define CefC_CollectLog_Bucket_Init		1024	/* Power of 2								*/
+#define CefC_CollectLog_Uri_Max			(CefC_NAME_MAXLEN * 4)
+#define CefC_CollectLog_Ts_Max			253402300800000000ULL	/* Year 10000 (us)			*/
+#define CefC_CollectLog_Time_Len		32
+/* A file is closed this long after the window end and the last update of its rows		*/
+#define CefC_CollectLog_Grace_Us		600000000ULL
+
+/****************************************************************************************
+ Structure Declarations
+ ****************************************************************************************/
+
+typedef struct _CefT_CollectLog_Name {
+	struct _CefT_CollectLog_Name*	next;
+	uint32_t		hashv;
+	uint16_t		name_len;
+	unsigned char*	name;				/* Name TLVs									*/
+	char*			uri;
+	uint64_t		total_data;			/* Sum of data_return_count since the start		*/
+	uint64_t		chunks;				/* Number of chunks (0: unknown)				*/
+} CefT_CollectLog_Name;
+
+typedef struct _CefT_CollectLog_Row {
+	struct _CefT_CollectLog_Row*	next;
+	uint32_t		hashv;
+	CefT_CollectLog_Name*	name;
+	char			router[CefC_Max_Log_Tag_Size + 1];
+	uint64_t		window_start;
+	uint64_t		window_end;
+	uint64_t		data;
+	uint64_t		faces;
+	uint64_t		first_ts;
+	uint64_t		last_ts;
+	uint64_t		updated_us;
+	struct _CefT_CollectLog_Period*	period;
+	int				changed;
+} CefT_CollectLog_Row;
+
+typedef struct {
+	CefT_CollectLog_Row**	list;
+	size_t					num;
+	size_t					cap;
+} CefT_CollectLog_List;
+
+/* The rows which were received first in one rotation interval: they make one CSV file */
+typedef struct _CefT_CollectLog_Period {
+	struct _CefT_CollectLog_Period*	next;		/* Older one							*/
+	char*					path;				/* NULL: not saved						*/
+	uint64_t				start_us;
+	CefT_CollectLog_List	rows;
+	int						dirty;				/* Changed after the file was written	*/
+} CefT_CollectLog_Period;
+
+struct CefT_CollectLog_Table {
+	CefT_CollectLog_Name**	names;		/* Hash buckets									*/
+	size_t					name_bucket_num;
+	size_t					name_num;
+	CefT_CollectLog_Row**	rows;		/* Hash buckets									*/
+	size_t					row_bucket_num;
+	size_t					row_num;
+	CefT_CollectLog_Period*	periods;	/* The newest one first							*/
+	char*					csv_dir;	/* NULL: not saved								*/
+	uint64_t				interval_us;
+	CefT_CollectLog_List	changed;
+};
+
+/* One element of "contents" of the part which is being parsed */
+typedef struct {
+	uint64_t	data;
+	uint64_t	faces;
+	uint64_t	first_ts;
+	uint64_t	last_ts;
+	uint32_t	name_off;
+	uint16_t	name_len;
+} CefT_CollectLog_Entry;
+
+typedef struct {
+	char					router[CefC_Max_Log_Tag_Size + 1];
+	uint64_t				window_start;
+	uint64_t				window_end;
+	CefT_CollectLog_Entry	entries[CefC_CollectLog_Entry_Max];
+	int						entry_num;
+	unsigned char			names[CefC_CollectLog_NamePool];
+	uint32_t				name_used;
+} CefT_CollectLog_Part;
+
+typedef struct {
+	const char*	p;
+	const char*	end;
+} CefT_CollectLog_Json;
+
+/****************************************************************************************
+ JSON (only what the fixed report format needs)
+ ****************************************************************************************/
+
+static void
+js_space (
+	CefT_CollectLog_Json* js
+) {
+	while (js->p < js->end && (*js->p == ' ' || *js->p == '\t')) {
+		js->p++;
+	}
+}
+
+static int									/* 1: the character was there and is consumed */
+js_char (
+	CefT_CollectLog_Json* js,
+	char c
+) {
+	js_space (js);
+	if (js->p < js->end && *js->p == c) {
+		js->p++;
+		return (1);
+	}
+	return (0);
+}
+
+static int
+js_uint (
+	CefT_CollectLog_Json* js,
+	uint64_t* val
+) {
+	int digits = 0;
+
+	js_space (js);
+	*val = 0;
+	while (js->p < js->end && *js->p >= '0' && *js->p <= '9') {
+		uint64_t d = (uint64_t) (*js->p - '0');
+		if (*val > (UINT64_MAX - d) / 10) {
+			return (-1);
+		}
+		*val = *val * 10 + d;
+		js->p++;
+		digits++;
+	}
+	return (digits > 0 ? 0 : -1);
+}
+
+static int
+js_bool (
+	CefT_CollectLog_Json* js
+) {
+	js_space (js);
+	if (js->end - js->p >= 4 && memcmp (js->p, "true", 4) == 0) {
+		js->p += 4;
+		return (0);
+	}
+	if (js->end - js->p >= 5 && memcmp (js->p, "false", 5) == 0) {
+		js->p += 5;
+		return (0);
+	}
+	return (-1);
+}
+
+/* The escapes which the sender writes: \" \\ and \u00XX (ASCII only) */
+static int									/* Returns the length, or -1				*/
+js_string (
+	CefT_CollectLog_Json* js,
+	char* out,
+	size_t out_size
+) {
+	size_t n = 0;
+
+	if (!js_char (js, '"')) {
+		return (-1);
+	}
+	while (js->p < js->end && *js->p != '"') {
+		unsigned char c = (unsigned char) *js->p++;
+
+		if (c < 0x20) {
+			return (-1);
+		}
+		if (c == '\\') {
+			if (js->p >= js->end) {
+				return (-1);
+			}
+			c = (unsigned char) *js->p++;
+			if (c == 'u') {
+				unsigned int v;
+				char hex[5];
+				char* endp;
+
+				if (js->end - js->p < 4) {
+					return (-1);
+				}
+				memcpy (hex, js->p, 4);
+				hex[4] = '\0';
+				v = (unsigned int) strtoul (hex, &endp, 16);
+				if (*endp != '\0' || v == 0 || v > 0x7f) {
+					return (-1);
+				}
+				js->p += 4;
+				c = (unsigned char) v;
+			} else if (c != '"' && c != '\\') {
+				return (-1);
+			}
+		}
+		if (n + 1 >= out_size) {
+			return (-1);
+		}
+		out[n++] = (char) c;
+	}
+	if (js->p >= js->end) {
+		return (-1);
+	}
+	js->p++;
+	out[n] = '\0';
+
+	return ((int) n);
+}
+
+/* Reads "key": and returns the index of the key in the list, or -1 */
+static int
+js_key (
+	CefT_CollectLog_Json* js,
+	const char* const* keys,
+	int key_num
+) {
+	char key[32];
+	int i;
+
+	if (js_string (js, key, sizeof (key)) < 0 || !js_char (js, ':')) {
+		return (-1);
+	}
+	for (i = 0 ; i < key_num ; i++) {
+		if (strcmp (key, keys[i]) == 0) {
+			return (i);
+		}
+	}
+	return (-1);
+}
+
+/* Every TLV must fit in the Name exactly */
+static int
+name_is_valid (
+	const unsigned char* name,
+	size_t name_len
+) {
+	size_t x = 0;
+
+	if (name_len < CefC_S_TLF || name_len > CefC_NAME_MAXLEN) {
+		return (0);
+	}
+	while (x + CefC_S_TLF <= name_len) {
+		x += CefC_S_TLF + (size_t) ((name[x + 2] << 8) | name[x + 3]);
+	}
+	return (x == name_len);
+}
+
+/* Decodes the Base64 Name into the pool of the part */
+static int
+name_decode (
+	CefT_CollectLog_Part* part,
+	const char* b64,
+	int b64_len,
+	CefT_CollectLog_Entry* e
+) {
+	unsigned char* out = &part->names[part->name_used];
+	int n;
+
+	if (b64_len <= 0 || b64_len % 4 != 0 ||
+		part->name_used + (uint32_t) (b64_len / 4 * 3) > sizeof (part->names)) {
+		return (-1);
+	}
+	n = EVP_DecodeBlock (out, (const unsigned char*) b64, b64_len);
+	if (n < 0) {
+		return (-1);
+	}
+	/* EVP_DecodeBlock counts the padding as data */
+	if (b64[b64_len - 1] == '=') {
+		n--;
+	}
+	if (b64[b64_len - 2] == '=') {
+		n--;
+	}
+	if (!name_is_valid (out, (size_t) n)) {
+		return (-1);
+	}
+	e->name_off = part->name_used;
+	e->name_len = (uint16_t) n;
+	part->name_used += (uint32_t) n;
+
+	return (0);
+}
+
+static int
+parse_entry (
+	CefT_CollectLog_Json* js,
+	CefT_CollectLog_Part* part
+) {
+	static const char* const keys[] = {
+		"name", "unique_face_count", "data_return_count", "first_event_ts", "last_event_ts"
+	};
+	CefT_CollectLog_Entry* e;
+	char b64[CefC_CollectLog_Part_Max];
+	unsigned int seen = 0;
+	int res;
+
+	if (part->entry_num >= CefC_CollectLog_Entry_Max || !js_char (js, '{')) {
+		return (-1);
+	}
+	e = &part->entries[part->entry_num];
+	do {
+		int k = js_key (js, keys, 5);
+
+		if (k < 0 || (seen & (1u << k))) {
+			return (-1);
+		}
+		seen |= 1u << k;
+		switch (k) {
+		case 0:
+			res = js_string (js, b64, sizeof (b64));
+			res = (res < 0) ? -1 : name_decode (part, b64, res, e);
+			break;
+		case 1:
+			res = js_uint (js, &e->faces);
+			break;
+		case 2:
+			res = js_uint (js, &e->data);
+			break;
+		case 3:
+			res = js_uint (js, &e->first_ts);
+			break;
+		default:
+			res = js_uint (js, &e->last_ts);
+			break;
+		}
+		if (res < 0) {
+			return (-1);
+		}
+	} while (js_char (js, ','));
+
+	if (seen != 0x1f || !js_char (js, '}') ||
+		e->first_ts >= CefC_CollectLog_Ts_Max || e->last_ts >= CefC_CollectLog_Ts_Max) {
+		return (-1);
+	}
+	part->entry_num++;
+
+	return (0);
+}
+
+static int
+parse_part (
+	const char* text,
+	size_t len,
+	CefT_CollectLog_Part* part
+) {
+	static const char* const keys[] = {
+		"schema_version", "router_id", "window_id", "window_start", "window_end",
+		"revision", "final", "part_index", "part_count", "contents"
+	};
+	CefT_CollectLog_Json js;
+	unsigned int seen = 0;
+	uint64_t val;
+	int res;
+
+	js.p = text;
+	js.end = text + len;
+	part->entry_num = 0;
+	part->name_used = 0;
+
+	if (!js_char (&js, '{')) {
+		return (-1);
+	}
+	do {
+		int k = js_key (&js, keys, 10);
+
+		if (k < 0 || (seen & (1u << k))) {
+			return (-1);
+		}
+		seen |= 1u << k;
+		res = 0;
+		switch (k) {
+		case 0:
+			res = js_uint (&js, &val);
+			if (res == 0 && val != 1) {
+				res = -1;
+			}
+			break;
+		case 1:
+			res = js_string (&js, part->router, sizeof (part->router));
+			break;
+		case 3:
+			res = js_uint (&js, &part->window_start);
+			break;
+		case 4:
+			res = js_uint (&js, &part->window_end);
+			break;
+		case 6:
+			res = js_bool (&js);
+			break;
+		case 9:
+			if (!js_char (&js, '[')) {
+				return (-1);
+			}
+			if (js_char (&js, ']')) {
+				break;
+			}
+			do {
+				if (parse_entry (&js, part) < 0) {
+					return (-1);
+				}
+			} while (js_char (&js, ','));
+			if (!js_char (&js, ']')) {
+				return (-1);
+			}
+			break;
+		default:
+			res = js_uint (&js, &val);
+			break;
+		}
+		if (res < 0) {
+			return (-1);
+		}
+	} while (js_char (&js, ','));
+
+	if (seen != 0x3ff || !js_char (&js, '}')) {
+		return (-1);
+	}
+	js_space (&js);
+	if (js.p != js.end || part->window_start >= part->window_end ||
+		part->window_end >= CefC_CollectLog_Ts_Max) {
+		return (-1);
+	}
+
+	return (0);
+}
+
+/****************************************************************************************
+ Table
+ ****************************************************************************************/
+
+static uint32_t
+hash_add (
+	uint32_t h,
+	const void* data,
+	size_t len
+) {
+	const unsigned char* p = (const unsigned char*) data;
+
+	while (len--) {
+		h = (h ^ *p++) * 16777619u;		/* FNV-1a */
+	}
+	return (h);
+}
+
+static int
+list_add (
+	CefT_CollectLog_List* l,
+	CefT_CollectLog_Row* row
+) {
+	if (l->num >= l->cap) {
+		size_t cap = (l->cap == 0) ? 256 : l->cap * 2;
+		CefT_CollectLog_Row** p =
+			(CefT_CollectLog_Row**) realloc (l->list, sizeof (*p) * cap);
+		if (p == NULL) {
+			return (-1);
+		}
+		l->list = p;
+		l->cap = cap;
+	}
+	l->list[l->num++] = row;
+
+	return (0);
+}
+
+CefT_CollectLog_Table*
+cef_collectlog_table_create (
+	const char* csv_dir,
+	uint32_t rotate_sec
+) {
+	CefT_CollectLog_Table* tbl;
+
+	tbl = (CefT_CollectLog_Table*) calloc (1, sizeof (CefT_CollectLog_Table));
+	if (tbl == NULL) {
+		return (NULL);
+	}
+	tbl->interval_us = (uint64_t) rotate_sec * 1000000ULL;
+	tbl->name_bucket_num = CefC_CollectLog_Bucket_Init;
+	tbl->row_bucket_num = CefC_CollectLog_Bucket_Init;
+	tbl->names = (CefT_CollectLog_Name**) calloc (tbl->name_bucket_num, sizeof (*tbl->names));
+	tbl->rows = (CefT_CollectLog_Row**) calloc (tbl->row_bucket_num, sizeof (*tbl->rows));
+	if (csv_dir != NULL) {
+		tbl->csv_dir = strdup (csv_dir);
+	}
+	if (tbl->names == NULL || tbl->rows == NULL || (csv_dir != NULL && tbl->csv_dir == NULL)) {
+		cef_collectlog_table_destroy (tbl);
+		return (NULL);
+	}
+
+	return (tbl);
+}
+
+static void
+period_destroy (
+	CefT_CollectLog_Period* p
+) {
+	size_t i;
+
+	for (i = 0 ; i < p->rows.num ; i++) {
+		free (p->rows.list[i]);
+	}
+	free (p->rows.list);
+	free (p->path);
+	free (p);
+}
+
+void
+cef_collectlog_table_destroy (
+	CefT_CollectLog_Table* tbl
+) {
+	size_t i;
+
+	if (tbl == NULL) {
+		return;
+	}
+	while (tbl->periods != NULL) {
+		CefT_CollectLog_Period* next = tbl->periods->next;
+		period_destroy (tbl->periods);
+		tbl->periods = next;
+	}
+	for (i = 0 ; tbl->names != NULL && i < tbl->name_bucket_num ; i++) {
+		CefT_CollectLog_Name* n = tbl->names[i];
+		while (n != NULL) {
+			CefT_CollectLog_Name* next = n->next;
+			free (n->name);
+			free (n->uri);
+			free (n);
+			n = next;
+		}
+	}
+	free (tbl->csv_dir);
+	free (tbl->changed.list);
+	free (tbl->names);
+	free (tbl->rows);
+	free (tbl);
+}
+
+/* <csv_dir>/YYYY-MM-DD_hh-mm.csv in local time.  An existing file is never overwritten:
+   if the name is taken, *start_us moves on to the next free minute */
+static char*
+period_path (
+	const char* dir,
+	uint64_t* start_us
+) {
+	char stamp[CefC_CollectLog_Time_Len];
+	char path[PATH_MAX];
+
+	for ( ; ; *start_us += 60000000ULL) {
+		time_t t = (time_t) (*start_us / 1000000ULL);
+		struct tm tm;
+
+		if (localtime_r (&t, &tm) == NULL ||
+			strftime (stamp, sizeof (stamp), "%Y-%m-%d_%H-%M", &tm) == 0 ||
+			snprintf (path, sizeof (path), "%s/%s.csv", dir, stamp) >= (int) sizeof (path)) {
+			return (NULL);
+		}
+		if (access (path, F_OK) != 0) {
+			return (strdup (path));
+		}
+	}
+}
+
+/* Returns the period for a new row: a new one when the interval has passed */
+static CefT_CollectLog_Period*
+period_current (
+	CefT_CollectLog_Table* tbl,
+	uint64_t now_us
+) {
+	CefT_CollectLog_Period* p = tbl->periods;
+
+	if (p != NULL && now_us < p->start_us + tbl->interval_us) {
+		return (p);
+	}
+	p = (CefT_CollectLog_Period*) calloc (1, sizeof (*p));
+	if (p == NULL) {
+		return (NULL);
+	}
+	/* The file name has minutes: the interval is counted from the time in the name */
+	p->start_us = now_us - now_us % 60000000ULL;
+	if (tbl->csv_dir != NULL) {
+		p->path = period_path (tbl->csv_dir, &p->start_us);
+		if (p->path == NULL) {
+			free (p);
+			return (NULL);
+		}
+	}
+	p->next = tbl->periods;
+	tbl->periods = p;
+
+	return (p);
+}
+
+static CefT_CollectLog_Name*
+name_find (
+	const CefT_CollectLog_Table* tbl,
+	const unsigned char* name,
+	uint16_t name_len,
+	uint32_t h
+) {
+	CefT_CollectLog_Name* n;
+
+	for (n = tbl->names[h & (tbl->name_bucket_num - 1)] ; n != NULL ; n = n->next) {
+		if (n->hashv == h && n->name_len == name_len &&
+			memcmp (n->name, name, name_len) == 0) {
+			return (n);
+		}
+	}
+	return (NULL);
+}
+
+static void
+name_grow (
+	CefT_CollectLog_Table* tbl
+) {
+	size_t num = tbl->name_bucket_num * 2;
+	CefT_CollectLog_Name** b = (CefT_CollectLog_Name**) calloc (num, sizeof (*b));
+	size_t i;
+
+	if (b == NULL) {
+		return;		/* The chains only get longer */
+	}
+	for (i = 0 ; i < tbl->name_bucket_num ; i++) {
+		CefT_CollectLog_Name* n = tbl->names[i];
+		while (n != NULL) {
+			CefT_CollectLog_Name* next = n->next;
+			n->next = b[n->hashv & (num - 1)];
+			b[n->hashv & (num - 1)] = n;
+			n = next;
+		}
+	}
+	free (tbl->names);
+	tbl->names = b;
+	tbl->name_bucket_num = num;
+}
+
+static void
+row_grow (
+	CefT_CollectLog_Table* tbl
+) {
+	size_t num = tbl->row_bucket_num * 2;
+	CefT_CollectLog_Row** b = (CefT_CollectLog_Row**) calloc (num, sizeof (*b));
+	size_t i;
+
+	if (b == NULL) {
+		return;
+	}
+	for (i = 0 ; i < tbl->row_bucket_num ; i++) {
+		CefT_CollectLog_Row* r = tbl->rows[i];
+		while (r != NULL) {
+			CefT_CollectLog_Row* next = r->next;
+			r->next = b[r->hashv & (num - 1)];
+			b[r->hashv & (num - 1)] = r;
+			r = next;
+		}
+	}
+	free (tbl->rows);
+	tbl->rows = b;
+	tbl->row_bucket_num = num;
+}
+
+static CefT_CollectLog_Name*
+name_get (
+	CefT_CollectLog_Table* tbl,
+	const unsigned char* name,
+	uint16_t name_len
+) {
+	uint32_t h = hash_add (2166136261u, name, name_len);
+	CefT_CollectLog_Name* n = name_find (tbl, name, name_len, h);
+	char uri[CefC_CollectLog_Uri_Max];
+
+	if (n != NULL) {
+		return (n);
+	}
+	n = (CefT_CollectLog_Name*) calloc (1, sizeof (*n));
+	if (n == NULL) {
+		return (NULL);
+	}
+	n->hashv = h;
+	n->name_len = name_len;
+	n->name = (unsigned char*) malloc (name_len);
+	if (n->name == NULL) {
+		free (n);
+		return (NULL);
+	}
+	memcpy (n->name, name, name_len);
+	memset (uri, 0, sizeof (uri));
+	cef_frame_conversion_name_to_uri (n->name, name_len, uri);
+	n->uri = strdup (uri);
+	if (n->uri == NULL) {
+		free (n->name);
+		free (n);
+		return (NULL);
+	}
+	if (tbl->name_num >= tbl->name_bucket_num) {
+		name_grow (tbl);
+	}
+	n->next = tbl->names[h & (tbl->name_bucket_num - 1)];
+	tbl->names[h & (tbl->name_bucket_num - 1)] = n;
+	tbl->name_num++;
+
+	return (n);
+}
+
+/* Finds a row, or makes an empty one in the period (NULL: the current period) */
+static CefT_CollectLog_Row*
+row_get (
+	CefT_CollectLog_Table* tbl,
+	CefT_CollectLog_Name* name,
+	const char* router,
+	uint64_t window_start,
+	uint64_t window_end,
+	CefT_CollectLog_Period* period,
+	uint64_t now_us,
+	int* created
+) {
+	CefT_CollectLog_Row* r;
+	uint32_t h;
+
+	*created = 0;
+	h = hash_add (name->hashv, router, strlen (router));
+	h = hash_add (h, &window_start, sizeof (window_start));
+	h = hash_add (h, &window_end, sizeof (window_end));
+
+	for (r = tbl->rows[h & (tbl->row_bucket_num - 1)] ; r != NULL ; r = r->next) {
+		if (r->hashv == h && r->name == name &&
+			r->window_start == window_start && r->window_end == window_end &&
+			strcmp (r->router, router) == 0) {
+			return (r);
+		}
+	}
+	r = (CefT_CollectLog_Row*) calloc (1, sizeof (*r));
+	if (r == NULL) {
+		return (NULL);
+	}
+	r->hashv = h;
+	r->name = name;
+	strcpy (r->router, router);
+	r->window_start = window_start;
+	r->window_end = window_end;
+	r->first_ts = UINT64_MAX;
+	r->period = (period != NULL) ? period : period_current (tbl, now_us);
+	if (tbl->row_num >= tbl->row_bucket_num) {
+		row_grow (tbl);
+	}
+	if (r->period == NULL || list_add (&r->period->rows, r) < 0) {
+		free (r);
+		return (NULL);
+	}
+	tbl->row_num++;
+	r->next = tbl->rows[h & (tbl->row_bucket_num - 1)];
+	tbl->rows[h & (tbl->row_bucket_num - 1)] = r;
+	*created = 1;
+
+	return (r);
+}
+
+/* Merges one element: maximum of the counts, minimum and maximum of the times */
+static int
+row_merge (
+	CefT_CollectLog_Table* tbl,
+	const CefT_CollectLog_Part* part,
+	const CefT_CollectLog_Entry* e,
+	uint64_t now_us
+) {
+	CefT_CollectLog_Name* name;
+	CefT_CollectLog_Row* r;
+	int changed = 0;
+
+	name = name_get (tbl, &part->names[e->name_off], e->name_len);
+	if (name == NULL) {
+		return (-1);
+	}
+	r = row_get (tbl, name, part->router,
+		part->window_start, part->window_end, NULL, now_us, &changed);
+	if (r == NULL) {
+		return (-1);
+	}
+
+	if (e->data > r->data) {
+		name->total_data += e->data - r->data;
+		r->data = e->data;
+		changed = 1;
+	}
+	if (e->faces > r->faces) {
+		r->faces = e->faces;
+		changed = 1;
+	}
+	if (e->first_ts < r->first_ts) {
+		r->first_ts = e->first_ts;
+		changed = 1;
+	}
+	if (e->last_ts > r->last_ts) {
+		r->last_ts = e->last_ts;
+		changed = 1;
+	}
+	r->updated_us = now_us;
+	if (changed) {
+		r->period->dirty = 1;
+	}
+	if (changed && !r->changed) {
+		if (list_add (&tbl->changed, r) < 0) {
+			return (-1);
+		}
+		r->changed = 1;
+	}
+
+	return (0);
+}
+
+int
+cef_collectlog_table_merge_part (
+	CefT_CollectLog_Table* tbl,
+	const char* part_text,
+	size_t len,
+	uint64_t now_us
+) {
+	CefT_CollectLog_Part* part;
+	int i;
+	int res = 0;
+
+	if (len > CefC_CollectLog_Part_Max) {
+		return (-1);
+	}
+	part = (CefT_CollectLog_Part*) malloc (sizeof (*part));
+	if (part == NULL) {
+		return (-2);
+	}
+	if (parse_part (part_text, len, part) < 0) {
+		free (part);
+		return (-1);
+	}
+	for (i = 0 ; i < part->entry_num && res == 0; i++) {
+		if (row_merge (tbl, part, &part->entries[i], now_us) < 0) {
+			res = -2;
+		}
+	}
+	free (part);
+
+	return (res);
+}
+
+/****************************************************************************************
+ Reading back the CSV files of an earlier run
+ ****************************************************************************************/
+
+/* One line of a CSV file */
+typedef struct {
+	uint64_t	window_start;
+	uint64_t	window_end;
+	char		router[CefC_Max_Log_Tag_Size + 1];
+	char		uri[CefC_CollectLog_Uri_Max];
+	uint64_t	data;
+	uint64_t	faces;
+	uint64_t	first_ts;
+	uint64_t	last_ts;
+} CefT_CollectLog_Line;
+
+/* The reverse of csv_field, followed by a comma */
+static int
+csv_read_text (
+	const char** p,
+	char* out,
+	size_t out_size
+) {
+	const char* s = *p;
+	size_t n = 0;
+
+	if (*s++ != '"') {
+		return (-1);
+	}
+	for ( ; ; s++) {
+		if (*s == '"') {
+			if (s[1] != '"') {
+				break;
+			}
+			s++;
+		}
+		if (*s == '\0' || n + 1 >= out_size) {
+			return (-1);
+		}
+		out[n++] = *s;
+	}
+	if (s[1] != ',') {
+		return (-1);
+	}
+	out[n] = '\0';
+	*p = s + 2;
+
+	return (0);
+}
+
+/* The reverse of format_time, followed by a comma */
+static int
+csv_read_time (
+	const char** p,
+	uint64_t* us
+) {
+	struct tm tm;
+	time_t t;
+	int len = 0;
+
+	memset (&tm, 0, sizeof (tm));
+	if (sscanf (*p, "%4d-%2d-%2dT%2d:%2d:%2dZ,%n", &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+			&tm.tm_hour, &tm.tm_min, &tm.tm_sec, &len) != 6 || len == 0) {
+		return (-1);
+	}
+	tm.tm_year -= 1900;
+	tm.tm_mon -= 1;
+	t = timegm (&tm);
+	if (t < 0) {
+		return (-1);
+	}
+	*us = (uint64_t) t * 1000000ULL;
+	*p += len;
+
+	return (0);
+}
+
+static int
+csv_read_line (
+	const char* s,
+	CefT_CollectLog_Line* l
+) {
+	unsigned long long data, faces;
+	int len = 0;
+
+	if (csv_read_time (&s, &l->window_start) < 0 ||
+		csv_read_time (&s, &l->window_end) < 0 ||
+		csv_read_text (&s, l->router, sizeof (l->router)) < 0 ||
+		csv_read_text (&s, l->uri, sizeof (l->uri)) < 0 ||
+		sscanf (s, "%llu,%llu,%n", &data, &faces, &len) != 2 || len == 0) {
+		return (-1);
+	}
+	s += len;
+	l->data = data;
+	l->faces = faces;
+	if (csv_read_time (&s, &l->first_ts) < 0 || csv_read_time (&s, &l->last_ts) < 0) {
+		return (-1);
+	}
+	return (0);
+}
+
+/* Reads the rows of one file.  With period == NULL the file is only checked */
+static int								/* 0: success, -1: not readable, -2: no memory	*/
+csv_read_file (
+	CefT_CollectLog_Table* tbl,
+	FILE* fp,
+	CefT_CollectLog_Period* period,
+	uint64_t now_us
+) {
+	CefT_CollectLog_Line* l;
+	unsigned char* name;
+	char* line = NULL;
+	size_t cap = 0;
+	int header = 1;
+	int res = 0;
+
+	l = (CefT_CollectLog_Line*) malloc (sizeof (*l));
+	name = (unsigned char*) malloc (CefC_Max_Length);
+	if (l == NULL || name == NULL) {
+		res = -2;
+	}
+	while (res == 0 && getline (&line, &cap, fp) > 0) {
+		CefT_CollectLog_Name* n;
+		CefT_CollectLog_Row* r;
+		int len, created;
+
+		line[strcspn (line, "\r\n")] = '\0';
+		/* The header and the total rows are made again when the file is written */
+		if (header || strncmp (line, ",,,", 3) == 0) {
+			header = 0;
+			continue;
+		}
+		if (csv_read_line (line, l) < 0) {
+			res = -1;
+			break;
+		}
+		len = cef_frame_conversion_uri_to_name (l->uri, name);
+		if (len <= 0 || !name_is_valid (name, (size_t) len)) {
+			res = -1;
+			break;
+		}
+		if (period == NULL) {
+			continue;
+		}
+		n = name_get (tbl, name, (uint16_t) len);
+		r = (n == NULL) ? NULL : row_get (tbl, n, l->router,
+			l->window_start, l->window_end, period, now_us, &created);
+		if (r == NULL) {
+			res = -2;
+			break;
+		}
+		if (l->data > r->data) {
+			n->total_data += l->data - r->data;
+			r->data = l->data;
+		}
+		if (l->faces > r->faces) {
+			r->faces = l->faces;
+		}
+		if (l->first_ts < r->first_ts) {
+			r->first_ts = l->first_ts;
+		}
+		if (l->last_ts > r->last_ts) {
+			r->last_ts = l->last_ts;
+		}
+		r->updated_us = now_us;
+	}
+	if (res == 0 && ferror (fp)) {
+		res = -1;
+	}
+	free (line);
+	free (name);
+	free (l);
+
+	return (res);
+}
+
+/* Returns the time in a file name which period_path made, or 0 */
+static uint64_t
+csv_name_time (
+	const char* file
+) {
+	struct tm tm;
+	time_t t;
+	int len = 0;
+
+	memset (&tm, 0, sizeof (tm));
+	if (sscanf (file, "%4d-%2d-%2d_%2d-%2d%n", &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
+			&tm.tm_hour, &tm.tm_min, &len) != 5 || len == 0) {
+		return (0);
+	}
+	if (strcmp (file + len, ".csv") != 0) {
+		return (0);
+	}
+	tm.tm_year -= 1900;
+	tm.tm_mon -= 1;
+	tm.tm_isdst = -1;
+	t = mktime (&tm);
+
+	return ((t < 0) ? 0 : (uint64_t) t * 1000000ULL);
+}
+
+int
+cef_collectlog_table_csv_load (
+	CefT_CollectLog_Table* tbl,
+	uint64_t now_us
+) {
+	struct dirent** list = NULL;
+	int num, i;
+	int res = 0;
+
+	if (tbl->csv_dir == NULL) {
+		return (0);
+	}
+	/* In the order of the names, so that the newest file becomes the first period */
+	num = scandir (tbl->csv_dir, &list, NULL, alphasort);
+	if (num < 0) {
+		return (-1);
+	}
+	for (i = 0 ; i < num ; i++) {
+		uint64_t start_us = csv_name_time (list[i]->d_name);
+		CefT_CollectLog_Period* p;
+		char path[PATH_MAX];
+		FILE* fp;
+		int r;
+
+		/* Files whose rows may still be updated, or which new rows still go to */
+		if (res < 0 || start_us == 0 ||
+			now_us >= start_us + tbl->interval_us + CefC_CollectLog_Grace_Us ||
+			snprintf (path, sizeof (path), "%s/%s", tbl->csv_dir, list[i]->d_name)
+				>= (int) sizeof (path)) {
+			continue;
+		}
+		fp = fopen (path, "r");
+		r = (fp == NULL) ? -1 : csv_read_file (tbl, fp, NULL, now_us);
+		if (r == -1) {
+			/* It is left as it is: rewriting it would lose what cannot be read */
+			fprintf (stderr, "[cefcollectlog] WARNING: cannot read %s, it is not continued\n",
+				path);
+		} else if (r == 0) {
+			p = (CefT_CollectLog_Period*) calloc (1, sizeof (*p));
+			if (p == NULL || (p->path = strdup (path)) == NULL) {
+				free (p);
+				r = -2;
+			} else {
+				p->start_us = start_us;
+				p->next = tbl->periods;
+				tbl->periods = p;
+				rewind (fp);
+				r = csv_read_file (tbl, fp, p, now_us);
+			}
+		}
+		if (fp != NULL) {
+			fclose (fp);
+		}
+		if (r == -2) {
+			res = -1;
+		}
+	}
+	for (i = 0 ; i < num ; i++) {
+		free (list[i]);
+	}
+	free (list);
+
+	return (res);
+}
+
+/****************************************************************************************
+ Output
+ ****************************************************************************************/
+
+/* Reads <URI>,<number of chunks> lines and sets the number of chunks of the Names */
+static void
+chunk_file_load (
+	CefT_CollectLog_Table* tbl,
+	const char* path
+) {
+	FILE* fp;
+	char line[CefC_CollectLog_Uri_Max + 64];
+	unsigned char* name;
+	size_t i;
+
+	for (i = 0 ; i < tbl->name_bucket_num ; i++) {
+		CefT_CollectLog_Name* n;
+		for (n = tbl->names[i] ; n != NULL ; n = n->next) {
+			n->chunks = 0;
+		}
+	}
+
+	fp = fopen (path, "r");
+	if (fp == NULL) {
+		if (errno != ENOENT) {
+			fprintf (stderr, "[cefcollectlog] WARNING: cannot read %s (%s)\n",
+				path, strerror (errno));
+		}
+		return;
+	}
+	name = (unsigned char*) malloc (CefC_Max_Length);
+	while (name != NULL && fgets (line, sizeof (line), fp) != NULL) {
+		CefT_CollectLog_Name* n;
+		char* comma;
+		char* endp;
+		unsigned long long chunks;
+		int len;
+
+		line[strcspn (line, "\r\n")] = '\0';
+		if (line[0] == '\0' || line[0] == '#') {
+			continue;
+		}
+		comma = strrchr (line, ',');
+		if (comma == NULL) {
+			continue;
+		}
+		*comma = '\0';
+		chunks = strtoull (comma + 1, &endp, 10);
+		if (*endp != '\0' || chunks == 0) {
+			continue;
+		}
+		len = cef_frame_conversion_uri_to_name (line, name);
+		if (len <= 0 || len > CefC_NAME_MAXLEN) {
+			continue;
+		}
+		n = name_find (tbl, name, (uint16_t) len, hash_add (2166136261u, name, (size_t) len));
+		if (n != NULL) {
+			n->chunks = chunks;		/* The last line wins */
+		}
+	}
+	free (name);
+	fclose (fp);
+}
+
+static void
+format_time (
+	uint64_t us,
+	char* out
+) {
+	time_t t = (time_t) (us / 1000000ULL);
+	struct tm tm;
+
+	if (gmtime_r (&t, &tm) == NULL ||
+		strftime (out, CefC_CollectLog_Time_Len, "%Y-%m-%dT%H:%M:%SZ", &tm) == 0) {
+		strcpy (out, "-");
+	}
+}
+
+/* The router ID comes from the network: control characters are not written out */
+static void
+router_text (
+	const char* router,
+	char* out
+) {
+	for ( ; *router != '\0' ; router++, out++) {
+		unsigned char c = (unsigned char) *router;
+		*out = (c < 0x20 || c == 0x7f) ? '?' : (char) c;
+	}
+	*out = '\0';
+}
+
+static void
+format_estimate (
+	uint64_t data,
+	uint64_t chunks,
+	char* out,
+	size_t out_size
+) {
+	if (chunks == 0) {
+		out[0] = '\0';
+	} else {
+		snprintf (out, out_size, "%.3f", (double) data / (double) chunks);
+	}
+}
+
+static void
+csv_field (
+	FILE* fp,
+	const char* s
+) {
+	fputc ('"', fp);
+	for ( ; *s != '\0' ; s++) {
+		if (*s == '"') {
+			fputc ('"', fp);
+		}
+		fputc (*s, fp);
+	}
+	fputc ('"', fp);
+}
+
+static int
+row_cmp (
+	const void* a,
+	const void* b
+) {
+	const CefT_CollectLog_Row* ra = *(CefT_CollectLog_Row* const*) a;
+	const CefT_CollectLog_Row* rb = *(CefT_CollectLog_Row* const*) b;
+	int r;
+
+	if (ra->name != rb->name) {
+		r = strcmp (ra->name->uri, rb->name->uri);
+		if (r != 0) {
+			return (r);
+		}
+		return (ra->name < rb->name) ? -1 : 1;
+	}
+	if (ra->window_start != rb->window_start) {
+		return (ra->window_start < rb->window_start) ? -1 : 1;
+	}
+	if (ra->window_end != rb->window_end) {
+		return (ra->window_end < rb->window_end) ? -1 : 1;
+	}
+	return strcmp (ra->router, rb->router);
+}
+
+/* Writes the rows, each Name followed by its total, as a table or as CSV */
+static void
+rows_write (
+	FILE* fp,
+	CefT_CollectLog_List* l,
+	int csv
+) {
+	uint64_t total = 0;
+	size_t i;
+
+	qsort (l->list, l->num, sizeof (l->list[0]), row_cmp);
+
+	if (csv) {
+		fprintf (fp, "window_start,window_end,router,name,data,faces,first,last,estimate\n");
+	} else {
+		fprintf (fp, "%-20s %-20s %-20s %10s %6s %-20s %-20s %10s %s\n",
+			"window_start", "window_end", "router", "data", "faces",
+			"first", "last", "estimate", "name");
+	}
+	for (i = 0 ; i < l->num ; i++) {
+		const CefT_CollectLog_Row* r = l->list[i];
+		const CefT_CollectLog_Name* n = r->name;
+		char start[CefC_CollectLog_Time_Len];
+		char end[CefC_CollectLog_Time_Len];
+		char first[CefC_CollectLog_Time_Len];
+		char last[CefC_CollectLog_Time_Len];
+		char router[CefC_Max_Log_Tag_Size + 1];
+		char est[64];
+
+		format_time (r->window_start, start);
+		format_time (r->window_end, end);
+		format_time (r->first_ts, first);
+		format_time (r->last_ts, last);
+		router_text (r->router, router);
+		format_estimate (r->data, n->chunks, est, sizeof (est));
+
+		if (csv) {
+			fprintf (fp, "%s,%s,", start, end);
+			csv_field (fp, router);
+			fputc (',', fp);
+			csv_field (fp, n->uri);
+			fprintf (fp, ",%llu,%llu,%s,%s,%s\n",
+				(unsigned long long) r->data, (unsigned long long) r->faces,
+				first, last, est);
+		} else {
+			fprintf (fp, "%-20s %-20s %-20s %10llu %6llu %-20s %-20s %10s %s\n",
+				start, end, router,
+				(unsigned long long) r->data, (unsigned long long) r->faces,
+				first, last, est, n->uri);
+		}
+
+		/* The total of the Name after its last row: of this file, or of all since the start */
+		total += r->data;
+		if (i + 1 < l->num && l->list[i + 1]->name == n) {
+			continue;
+		}
+		if (!csv) {
+			total = n->total_data;
+		}
+		format_estimate (total, n->chunks, est, sizeof (est));
+		if (csv) {
+			fprintf (fp, ",,,");
+			csv_field (fp, n->uri);
+			fprintf (fp, ",%llu,,,,%s\n", (unsigned long long) total, est);
+		} else {
+			fprintf (fp, "%-20s %-20s %-20s %10llu %6s %-20s %-20s %10s %s\n",
+				"total", "-", "-", (unsigned long long) total, "-",
+				"-", "-", est, n->uri);
+		}
+		total = 0;
+	}
+}
+
+void
+cef_collectlog_table_print_changed (
+	CefT_CollectLog_Table* tbl,
+	const char* chunk_file
+) {
+	size_t i;
+
+	if (tbl->changed.num == 0) {
+		return;
+	}
+	chunk_file_load (tbl, chunk_file);
+	rows_write (stdout, &tbl->changed, 0);
+	fflush (stdout);
+	for (i = 0 ; i < tbl->changed.num ; i++) {
+		tbl->changed.list[i]->changed = 0;
+	}
+	tbl->changed.num = 0;
+}
+
+/* Replaces one CSV file.  It is on the disk when this returns 0 */
+static int
+period_write (
+	CefT_CollectLog_Period* p,
+	const char* dir
+) {
+	char tmp[PATH_MAX];
+	FILE* fp;
+	int err, fd;
+
+	if (snprintf (tmp, sizeof (tmp), "%s.tmp", p->path) >= (int) sizeof (tmp)) {
+		errno = ENAMETOOLONG;
+		return (-1);
+	}
+	fp = fopen (tmp, "w");
+	if (fp == NULL) {
+		return (-1);
+	}
+	rows_write (fp, &p->rows, 1);
+	err = (ferror (fp) || fflush (fp) != 0 || fsync (fileno (fp)) != 0);
+	if (fclose (fp) != 0 || err) {
+		return (-1);
+	}
+
+	/* A reader never sees a partly written file */
+	if (rename (tmp, p->path) != 0) {
+		return (-1);
+	}
+	fd = open (dir, O_RDONLY);
+	if (fd < 0) {
+		return (-1);
+	}
+	err = fsync (fd);
+	close (fd);
+
+	return (err);
+}
+
+int
+cef_collectlog_table_csv_write (
+	CefT_CollectLog_Table* tbl,
+	const char* chunk_file
+) {
+	CefT_CollectLog_Period* p;
+	int loaded = 0;
+	int res = 0;
+
+	for (p = tbl->periods ; p != NULL ; p = p->next) {
+		if (p->path == NULL || !p->dirty) {
+			continue;
+		}
+		if (!loaded) {
+			chunk_file_load (tbl, chunk_file);
+			loaded = 1;
+		}
+		if (period_write (p, tbl->csv_dir) < 0) {
+			fprintf (stderr, "[cefcollectlog] WARNING: cannot write %s (%s)\n",
+				p->path, strerror (errno));
+			res = -1;		/* It stays dirty and is written again next time */
+		} else {
+			p->dirty = 0;
+		}
+	}
+
+	return (res);
+}
+
+/* A period is closed when no more reports for its rows are expected */
+static int
+period_is_closed (
+	const CefT_CollectLog_Table* tbl,
+	const CefT_CollectLog_Period* p,
+	uint64_t now_us
+) {
+	size_t i;
+
+	if (now_us < p->start_us + tbl->interval_us || (p->path != NULL && p->dirty)) {
+		return (0);
+	}
+	for (i = 0 ; i < p->rows.num ; i++) {
+		const CefT_CollectLog_Row* r = p->rows.list[i];
+
+		if (r->changed ||
+			now_us < r->window_end + CefC_CollectLog_Grace_Us ||
+			now_us < r->updated_us + CefC_CollectLog_Grace_Us) {
+			return (0);
+		}
+	}
+	return (1);
+}
+
+void
+cef_collectlog_table_prune (
+	CefT_CollectLog_Table* tbl,
+	uint64_t now_us
+) {
+	CefT_CollectLog_Period** pp = &tbl->periods;
+
+	while (*pp != NULL) {
+		CefT_CollectLog_Period* p = *pp;
+		size_t i;
+
+		if (!period_is_closed (tbl, p, now_us)) {
+			pp = &p->next;
+			continue;
+		}
+		for (i = 0 ; i < p->rows.num ; i++) {
+			CefT_CollectLog_Row* r = p->rows.list[i];
+			CefT_CollectLog_Row** rp = &tbl->rows[r->hashv & (tbl->row_bucket_num - 1)];
+
+			while (*rp != r) {
+				rp = &(*rp)->next;
+			}
+			*rp = r->next;
+			tbl->row_num--;
+		}
+		*pp = p->next;
+		period_destroy (p);
+	}
+}

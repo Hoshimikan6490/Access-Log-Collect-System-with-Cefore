@@ -237,6 +237,7 @@ AC_CONFIG_FILES([
   tools/ccninfo/Makefile
   tools/cefsubfile/Makefile
   tools/cefpubfile/Makefile
+  tools/cefcollectlog/Makefile
 ])
 
 dnl

@@ -29,7 +29,7 @@
 
 # load sub directry
 SUBDIRS=cefgetstream cefputstream cefgetfile cefputfile cefgetchunk ccninfo
-SUBDIRS+=cefpubfile cefsubfile
+SUBDIRS+=cefpubfile cefsubfile cefcollectlog
 
 # check csmgr
 if CSMGR_ENABLE

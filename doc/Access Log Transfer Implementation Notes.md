@@ -1,6 +1,6 @@
 # Access Log Transfer: Implementation Notes
 
-Companion to [Access Log Transfer Design.md](<Access Log Transfer Design.md>) ("the plan"). The plan holds the design; this file holds the decisions that led to it, the code facts behind them, the hazards to watch when changing the code, the checks to run, and the choices open to review. The design is implemented, except for receiving the report at the Producer. Code facts come from reading the source; nothing here has been built or run.
+Companion to [Access Log Transfer Design.md](<Access Log Transfer Design.md>) ("the plan"). The plan holds the design; this file holds the decisions that led to it, the code facts behind them, the hazards to watch when changing the code, the checks to run, and the choices open to review. The design is implemented; the receiver (`cefcollectlog`) does not accept TCP yet. Code facts come from reading the source; nothing here has been built or run.
 
 ## 1. Decisions
 
@@ -85,7 +85,7 @@ Why these, in short:
 
 The requirements are in design 6.4. Facts behind them:
 
-- No tool in this repository can be the receiver as it is. `cefsubfile` accepts 8 sessions, writes the parts of a session back to back into one file without a separator, and writes a part only after all earlier parts have arrived. It is still the reference for the Reflexive Forwarding steps.
+- No other tool in this repository could be used as the receiver. `cefsubfile` accepts 8 sessions, writes the parts of a session back to back into one file without a separator, and writes a part only after all earlier parts have arrived. It is still the reference for the Reflexive Forwarding steps.
 - The sender sends the Trigger Interest with chunk number 0 every time after the first Reflexive Interest, and ignores Trigger Data which has a chunk number (`cef_access_log_send_icn`).
 - The repository links no JSON library (OpenSSL, already linked, can decode Base64).
 
