@@ -74,6 +74,7 @@ The CSV files of `-f` are the only data the tool writes. The reports themselves 
 
 - One file holds the rows which were received first within one `CSV_ROTATE_INTERVAL`. The interval starts when the first such row arrives, and the file is named from that time in local time: `YYYY-MM-DD_hh-mm.csv`. No file is made while nothing arrives.
 - A later update of a row rewrites the file which holds the row, even an older one. So a row is in one file only (exception: section 9).
+- The rows of a file are in the order in which they were first received. An update does not move a row.
 - The interval is counted from the time in the file name (to the minute).
 - A file is read back from its `name_tlv` column (the Base64 of the Name TLVs), not from the URI: a URI does not always convert back to the same Name.
 - A row which is found in two read files is kept in the newer one.
@@ -108,7 +109,7 @@ A row is final (`1`) once a part of a final report (`final` true) contained it; 
 | estimate | Estimated retrieval count (section 7), shown whenever it can be calculated, otherwise empty |
 | name_tlv | CSV only: Base64 of the Name TLVs |
 
-- Terminal: a readable table. While running, the changed rows are printed when a session completes or is dropped. Reports are cumulative, so a row can appear again with larger values.
+- Terminal: a readable table. While running, the changed rows are printed, in the order in which they changed, when a session completes or is dropped. Reports are cumulative, so a row can appear again with larger values.
 - `-f`: CSV files with the same columns (section 5).
 - No filtering by time or Name.
 

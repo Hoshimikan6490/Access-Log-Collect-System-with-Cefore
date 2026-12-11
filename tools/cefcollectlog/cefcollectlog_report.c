@@ -811,7 +811,9 @@ row_move (
 	while (old->list[i] != r) {
 		i++;
 	}
-	old->list[i] = old->list[--old->num];
+	/* The rest keeps its order, which is the order of the lines in the file */
+	old->num--;
+	memmove (&old->list[i], &old->list[i + 1], sizeof (old->list[0]) * (old->num - i));
 	r->period = period;
 
 	return (0);
@@ -1325,32 +1327,7 @@ csv_field (
 	fputc ('"', fp);
 }
 
-static int
-row_cmp (
-	const void* a,
-	const void* b
-) {
-	const CefT_CollectLog_Row* ra = *(CefT_CollectLog_Row* const*) a;
-	const CefT_CollectLog_Row* rb = *(CefT_CollectLog_Row* const*) b;
-	int r;
-
-	if (ra->name != rb->name) {
-		r = strcmp (ra->name->uri, rb->name->uri);
-		if (r != 0) {
-			return (r);
-		}
-		return (ra->name < rb->name) ? -1 : 1;
-	}
-	if (ra->window_start != rb->window_start) {
-		return (ra->window_start < rb->window_start) ? -1 : 1;
-	}
-	if (ra->window_end != rb->window_end) {
-		return (ra->window_end < rb->window_end) ? -1 : 1;
-	}
-	return strcmp (ra->router, rb->router);
-}
-
-/* Writes the rows in the order of the Names, as a table or as CSV */
+/* Writes the rows in the order of the list, as a table or as CSV */
 static void
 rows_write (
 	FILE* fp,
@@ -1358,8 +1335,6 @@ rows_write (
 	int csv
 ) {
 	size_t i;
-
-	qsort (l->list, l->num, sizeof (l->list[0]), row_cmp);
 
 	if (csv) {
 		fprintf (fp, "window_start,window_end,router,name,data,faces,first,last,final,estimate,name_tlv\n");
