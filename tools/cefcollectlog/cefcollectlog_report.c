@@ -65,6 +65,7 @@ typedef struct _CefT_CollectLog_Row {
 	uint64_t		first_ts;
 	uint64_t		last_ts;
 	uint64_t		updated_us;
+	int				final;				/* A final report contained this row			*/
 	struct _CefT_CollectLog_Period*	period;
 	int				changed;
 } CefT_CollectLog_Row;
@@ -111,6 +112,7 @@ typedef struct {
 	char					router[CefC_Max_Log_Tag_Size + 1];
 	uint64_t				window_start;
 	uint64_t				window_end;
+	int						final;
 	CefT_CollectLog_Entry	entries[CefC_CollectLog_Entry_Max];
 	int						entry_num;
 	unsigned char			names[CefC_CollectLog_NamePool];
@@ -171,15 +173,18 @@ js_uint (
 
 static int
 js_bool (
-	CefT_CollectLog_Json* js
+	CefT_CollectLog_Json* js,
+	int* val
 ) {
 	js_space (js);
 	if (js->end - js->p >= 4 && memcmp (js->p, "true", 4) == 0) {
 		js->p += 4;
+		*val = 1;
 		return (0);
 	}
 	if (js->end - js->p >= 5 && memcmp (js->p, "false", 5) == 0) {
 		js->p += 5;
+		*val = 0;
 		return (0);
 	}
 	return (-1);
@@ -420,7 +425,7 @@ parse_part (
 			res = js_uint (&js, &part->window_end);
 			break;
 		case 6:
-			res = js_bool (&js);
+			res = js_bool (&js, &part->final);
 			break;
 		case 9:
 			if (!js_char (&js, '[')) {
@@ -827,6 +832,11 @@ row_merge (
 		r->last_ts = e->last_ts;
 		changed = 1;
 	}
+	/* A capacity report which arrives later does not clear it */
+	if (part->final && !r->final) {
+		r->final = 1;
+		changed = 1;
+	}
 	r->updated_us = now_us;
 	if (changed) {
 		r->period->dirty = 1;
@@ -887,6 +897,7 @@ typedef struct {
 	uint64_t	faces;
 	uint64_t	first_ts;
 	uint64_t	last_ts;
+	int			final;
 } CefT_CollectLog_Line;
 
 /* The reverse of csv_field, followed by a comma */
@@ -968,9 +979,12 @@ csv_read_line (
 	s += len;
 	l->data = data;
 	l->faces = faces;
-	if (csv_read_time (&s, &l->first_ts) < 0 || csv_read_time (&s, &l->last_ts) < 0) {
+	if (csv_read_time (&s, &l->first_ts) < 0 || csv_read_time (&s, &l->last_ts) < 0 ||
+		(s[0] != '0' && s[0] != '1') || s[1] != ',') {
 		return (-1);
 	}
+	l->final = (s[0] == '1');
+
 	return (0);
 }
 
@@ -1037,6 +1051,7 @@ csv_read_file (
 		if (l->last_ts > r->last_ts) {
 			r->last_ts = l->last_ts;
 		}
+		r->final |= l->final;
 		r->updated_us = now_us;
 	}
 	if (res == 0 && ferror (fp)) {
@@ -1297,11 +1312,11 @@ rows_write (
 	qsort (l->list, l->num, sizeof (l->list[0]), row_cmp);
 
 	if (csv) {
-		fprintf (fp, "window_start,window_end,router,name,data,faces,first,last,estimate\n");
+		fprintf (fp, "window_start,window_end,router,name,data,faces,first,last,final,estimate\n");
 	} else {
-		fprintf (fp, "%-20s %-20s %-20s %10s %6s %-20s %-20s %10s %s\n",
+		fprintf (fp, "%-20s %-20s %-20s %10s %6s %-20s %-20s %5s %10s %s\n",
 			"window_start", "window_end", "router", "data", "faces",
-			"first", "last", "estimate", "name");
+			"first", "last", "final", "estimate", "name");
 	}
 	for (i = 0 ; i < l->num ; i++) {
 		const CefT_CollectLog_Row* r = l->list[i];
@@ -1325,14 +1340,14 @@ rows_write (
 			csv_field (fp, router);
 			fputc (',', fp);
 			csv_field (fp, n->uri);
-			fprintf (fp, ",%llu,%llu,%s,%s,%s\n",
+			fprintf (fp, ",%llu,%llu,%s,%s,%d,%s\n",
 				(unsigned long long) r->data, (unsigned long long) r->faces,
-				first, last, est);
+				first, last, r->final, est);
 		} else {
-			fprintf (fp, "%-20s %-20s %-20s %10llu %6llu %-20s %-20s %10s %s\n",
+			fprintf (fp, "%-20s %-20s %-20s %10llu %6llu %-20s %-20s %5d %10s %s\n",
 				start, end, router,
 				(unsigned long long) r->data, (unsigned long long) r->faces,
-				first, last, est, n->uri);
+				first, last, r->final, est, n->uri);
 		}
 
 		/* The total of the Name after its last row: of this file, or of all since the start */
@@ -1347,11 +1362,11 @@ rows_write (
 		if (csv) {
 			fprintf (fp, ",,,");
 			csv_field (fp, n->uri);
-			fprintf (fp, ",%llu,,,,%s\n", (unsigned long long) total, est);
+			fprintf (fp, ",%llu,,,,,%s\n", (unsigned long long) total, est);
 		} else {
-			fprintf (fp, "%-20s %-20s %-20s %10llu %6s %-20s %-20s %10s %s\n",
+			fprintf (fp, "%-20s %-20s %-20s %10llu %6s %-20s %-20s %5s %10s %s\n",
 				"total", "-", "-", (unsigned long long) total, "-",
-				"-", "-", est, n->uri);
+				"-", "-", "-", est, n->uri);
 		}
 		total = 0;
 	}

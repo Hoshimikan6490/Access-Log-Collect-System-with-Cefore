@@ -89,6 +89,8 @@ The CSV files of `-f` are the only data the tool writes. The reports themselves 
 
 One row is `(router_id, window_start, window_end, Contents Name)`. All parts and revisions of a row are merged as in transfer design 2.3: the maximum of `data_return_count` and of `unique_face_count`, the minimum of `first_event_ts`, the maximum of `last_event_ts`. Routers with different window lengths keep their own rows.
 
+A row is final (`1`) once a part of a final report (`final` true) contained it; a capacity report which arrives later does not clear it. A row which is not final (`0`) holds only the values of capacity reports: the final report has not arrived yet or was lost, or the entry was evicted at the router before the window closed. A final row can still be an undercount (transfer design 2.3).
+
 `unique_face_count` is the approximate number of terminals which retrieved the content below that router in that window. It shows which router served how many users. The name stays, since Faces are what is counted. **It is never added across windows, routers or Names.** A number of terminals across Names cannot be derived, because Face-IDs are not sent.
 
 ### 6.2 Results
@@ -101,12 +103,13 @@ One row is `(router_id, window_start, window_end, Contents Name)`. All parts and
 | data | `data_return_count` |
 | faces | `unique_face_count` |
 | first, last | UTC, ISO 8601 |
+| final | `1` if a final report contained the row, otherwise `0` (6.1) |
 | estimate | Estimated retrieval count (section 7), shown whenever it can be calculated, otherwise empty |
 
 Each Contents Name also has a total row with only the sum of `data` over windows and routers and its estimate. In a CSV file it is the sum of the rows of that file. On the terminal it is the sum since the tool started, including the rows read back (section 5).
 
 - Terminal: a readable table. While running, the changed rows and their totals are printed when a session completes or is dropped. Reports are cumulative, so a row can appear again with larger values.
-- `-f`: CSV files with the same columns (section 5). The window, router, faces, first and last columns of a total row are empty.
+- `-f`: CSV files with the same columns (section 5). The window, router, faces, first, last and final columns of a total row are empty.
 - No filtering by time or Name.
 
 ## 7. Estimated Retrieval Count
