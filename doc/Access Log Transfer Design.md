@@ -6,7 +6,7 @@ This design covers collecting access-log aggregates at a router, selecting them 
 
 Transfer is best effort. The router attempts to send the report; it does not require an application-level receipt or storage confirmation. The only repetition is the bounded resend of the Trigger Interest in 6.2; a report is never sent again after its session has ended.
 
-Known limitations that are accepted for now are listed in section 9.
+Known limitations that are accepted for now are listed in section 8.
 
 ## 2. Aggregation
 
@@ -29,7 +29,7 @@ Only one window is open at a time, so the window is held once in the aggregation
 `(Face-ID, Contents Name)`
 
 - Contents Name is the complete Name with the chunk-number component removed.
-- Increment the Data-return counter when the router invokes the forwarding operation for a downstream Face. Count every chunk; do not filter by chunk number. The current `access_count` (chunk 0 only) is removed.
+- Increment the Data-return counter when the router invokes the forwarding operation for a downstream Face. Count every chunk; do not filter by chunk number.
 - Do not retain an individual record for each Data packet. Keep the counter and the first and last event timestamps per entry.
 - Record a Face only when the Data forwarded to it carries this router's own Log Tag. A Data carrying another router's tag is recorded by that router.
 - A Name longer than `ACCESS_LOG_NAME_MAX` is not recorded; it is counted and reported in the per-window warning summary (4.2).
@@ -58,7 +58,7 @@ The result may undercount after an eviction or a restart, but never double count
 
 `revision` starts at 1 in each window and increases by one for every snapshot of that window; it is shared by all destinations of the snapshot. `final` is 1 only on the snapshot created when the window closes.
 
-**Estimated retrieval count.** `data_return_count` counts Data, so it cannot compare contents of different sizes. The receiver (the Producer) estimates the number of retrievals of a content as follows. Routers and the report format do not change.
+**Estimated retrieval count.** `data_return_count` counts Data, so it cannot compare contents of different sizes. The receiver (the Producer) estimates the number of retrievals of a content as follows.
 
 1. Merge the reports with the rule above.
 2. Add up the merged `data_return_count` of the Contents Name over the windows (and routers) of interest.
@@ -180,29 +180,25 @@ These follow from what the sender does. The receiver is `cefcollectlog` (TCP is 
 1. Accept one connection per window and revision of a router. Read repeated frames of a 4-byte network-byte-order length followed by that many bytes of JSON, until the sender closes. No response is sent.
 2. The length is at most 4096. A connection may end in the middle of a frame; keep the complete parts received before it.
 
-**Both:** reports are not authenticated (section 9), so check the length, the JSON types and the Base64 Name before use. `final` may never arrive (best effort), so the receiver must not wait for it to make a window's values available.
+**Both:** reports are not authenticated (section 8), so check the length, the JSON types and the Base64 Name before use. `final` may never arrive (best effort), so the receiver must not wait for it to make a window's values available.
 
-## 7. Changes from the Earlier Implementation
-
-The implementation before this design also aggregated by Face-ID and Contents Name without the chunk number, but kept two buffers that were swapped when a threshold was reached, and had no windows and no transfer. It was replaced by one aggregation state plus snapshots and a queue: `access_count` was removed, the `chunk_count` counter became `data_return_count`, `cefstatus --accesslog` shows the open window, and the memory use of the aggregation state was halved.
-
-## 8. Parameters
+## 7. Parameters
 
 | Parameter | Default | Range | Note |
 | --- | --- | --- | --- |
-| `ACCESS_LOG_WINDOW` | 600 | 10-86400 (seconds) | new |
-| `ACCESS_LOG_BUFFER_SIZE` | 4096 | 1-1048576 | existing; entries of the one aggregation state |
-| `ACCESS_LOG_NAME_MAX` | 256 | 1-1024 | existing |
-| `ACCESS_LOG_SNAPSHOT_THRESHOLD` | 80 | 1-100 (%) | replaces `ACCESS_LOG_SWAP_THRESHOLD` |
-| `ACCESS_LOG_QUEUE_LEN` | 4 | 1-64 | new |
-| `ACCESS_LOG_DEST_DEPTH` | 1 | 1-32 | new |
-| `ACCESS_LOG_DEST` | none | repeatable | new |
-| `ACCESS_LOG_TRIGGER_RETRY_MAX` | 8 | 0-64 | new |
-| `ACCESS_LOG_SEND_JITTER` | 30 | 0-600 (seconds) | new |
+| `ACCESS_LOG_WINDOW` | 600 | 10-86400 (seconds) | |
+| `ACCESS_LOG_BUFFER_SIZE` | 4096 | 1-1048576 | entries of the one aggregation state |
+| `ACCESS_LOG_NAME_MAX` | 256 | 1-1024 | |
+| `ACCESS_LOG_SNAPSHOT_THRESHOLD` | 80 | 1-100 (%) | |
+| `ACCESS_LOG_QUEUE_LEN` | 4 | 1-64 | |
+| `ACCESS_LOG_DEST_DEPTH` | 1 | 1-32 | |
+| `ACCESS_LOG_DEST` | none | repeatable | |
+| `ACCESS_LOG_TRIGGER_RETRY_MAX` | 8 | 0-64 | |
+| `ACCESS_LOG_SEND_JITTER` | 30 | 0-600 (seconds) | |
 
 Fixed in the code: part size (4096 bytes), TCP timeouts, Trigger Interest lifetime (2 seconds), and the maximum number of manual rules.
 
-## 9. Known Limitations
+## 8. Known Limitations
 
 - **Scale of aggregation.** The state holds one entry per (Face, Name). Many Consumers or many Names exceed the buffer, entries are evicted, and the result is undercounted (2.3). `unique_face_count` is the number of Face entries still present.
 - **Capacity snapshots can fire often** on a busy router, since there is no minimum interval between them. The queue then discards capacity snapshots (4.2). With a short queue, a final snapshot that is waiting for its send delay can block the capacity snapshots of the next window.

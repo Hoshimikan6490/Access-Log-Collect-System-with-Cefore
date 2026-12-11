@@ -18,7 +18,7 @@ Why these, in short:
 
 - **D1.** After an eviction a later snapshot can hold a smaller value or lack a Name, so "replace by the latest revision" loses data. Merging by maximum never double counts and may undercount. Clearing after each snapshot would give exact sums but breaks `unique_face_count` (not additive), so it was not chosen.
 - **D3.** The reporting router would otherwise record its own Trigger Data: a Producer with a wildcard `collect: true` tags it, and the local application Face carries no tag of its own, so the router's tag is used and recorded.
-- **D4.** Routers cap Interest lifetimes at 2 seconds by default (`REGULAR_INTEREST_MAX_LIFETIME`, `SYMBOLIC_INTEREST_MAX_LIFETIME=4`), so without keepalive resends a session expires after about 3 seconds (the lifetime plus the 1 second t-PIT margin `CefC_TPIT_LIFETIME_BUFF`). Early drafts assumed 10 seconds; that was wrong.
+- **D4.** Routers cap Interest lifetimes at 2 seconds by default (`REGULAR_INTEREST_MAX_LIFETIME`, `SYMBOLIC_INTEREST_MAX_LIFETIME=4`), so without keepalive resends a session expires after about 3 seconds (the lifetime plus the 1 second t-PIT margin `CefC_TPIT_LIFETIME_BUFF`).
 - **D6.** Using the FIB had many failure modes: only a default route (typical for edge routers), a shared ancestor prefix, local applications and `csmgrd` content with no FIB entry, routes disappearing when a Face closes, routes changing between snapshots, and FIB reads from a second thread (the FIB is changed without locks by Face cleanup, `cefroute` and `cefbabeld`). A Name-based rule has none of these; the price is that the depth is configured, not discovered.
 - **D7.** A time thread closing windows on its own clock races with events stamped earlier by the main loop.
 
@@ -71,15 +71,14 @@ Why these, in short:
 
 ## 5. Choices open to review (implemented as written in the plan)
 
-1. Parameter names and defaults (plan section 8), in particular the rename of `ACCESS_LOG_SWAP_THRESHOLD` to `ACCESS_LOG_SNAPSHOT_THRESHOLD`.
-2. The window is not part of the entry key (2.2); plan section 7 used to say it was.
-3. `first_event_ts` and `last_event_ts` per Name; the earlier plan text read as per window.
-4. Removal of `access_count`.
-5. Queue replacement only when no entry was evicted between two snapshots (4.2).
-6. The random start delay applies only to final snapshots, not to capacity snapshots (6.2).
-7. The report Name is treated as `collect: false` even on a Producer that lists it in `log_tag.yaml` (2.4).
-8. `ACCESS_LOG_DEST` syntax (comma separator, malformed line stops start-up).
-9. No separate on/off switch for the transfer: `ENABLE_ACCESS_LOG=1` starts it.
+1. Parameter names and defaults (plan section 7).
+2. The window is not part of the entry key (2.2).
+3. `first_event_ts` and `last_event_ts` per Name, not per window.
+4. Queue replacement only when no entry was evicted between two snapshots (4.2).
+5. The random start delay applies only to final snapshots, not to capacity snapshots (6.2).
+6. The report Name is treated as `collect: false` even on a Producer that lists it in `log_tag.yaml` (2.4).
+7. `ACCESS_LOG_DEST` syntax (comma separator, malformed line stops start-up).
+8. No separate on/off switch for the transfer: `ENABLE_ACCESS_LOG=1` starts it.
 
 ## 6. Receiver (Producer): code facts and open choices
 

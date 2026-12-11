@@ -174,7 +174,7 @@ cefcollectlog receives the access log reports which the routers send by Reflexiv
 | result_dir  | With `-f`, the results are saved as CSV files `YYYY-MM-DD_hh-mm.csv` in this directory (default: `~/AccessLog`). A new file is started every hour. |
 | chunk_file  | File of `URI,number of chunks`, used for the estimated retrieval count (default: `~/cefcollectlog_chunks.csv`). |
 
-The columns are the window, the router (`LOG_TAG_NAME`), the number of Data returned, the number of Faces (an approximation of the number of terminals below the router; do not add it up), the first and last access, the estimated retrieval count and the Name. A "total" row follows the rows of each Name.
+The columns are the window, the router (`LOG_TAG_NAME`), the number of Data returned, the number of Faces (an approximation of the number of terminals below the router; do not add it up), the first and last access, `final` (1: a final report contained the row), the estimated retrieval count and the Name. CSV files also have the Name TLVs in Base64 (`name_tlv`).
 
 Without `-f` nothing is saved. `cefcollectlog.conf` in the Cefore configuration directory sets `CHUNK_FILE`, `CSV_DIR` and `CSV_ROTATE_INTERVAL` (seconds, default 3600).
 

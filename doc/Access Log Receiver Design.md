@@ -7,12 +7,11 @@
 The sender, the report format and the rules the numbers depend on are in [Access Log Transfer Design.md](<Access Log Transfer Design.md>) ("the transfer design"). This document does not repeat the report format (transfer design 6.1).
 
 - Transport: Reflexive Forwarding first. TCP is added later.
-- The routers (the sender) are not changed.
 - Expected scale: tens of routers and thousands of contents.
 
 ## 2. Form and Command Line
 
-A resident tool in C under `tools/cefcollectlog/`, using `libcefore`. It runs in the foreground and stops on Ctrl+C (or SIGTERM). It has no new library dependency.
+A resident tool in C under `tools/cefcollectlog/`, using `libcefore`. It runs in the foreground and stops on Ctrl+C (or SIGTERM).
 
 `cefcollectlog uri... [-f [result_dir]] [-m chunk_file] [-d config_file_dir] [-p port_num]`
 
@@ -74,7 +73,7 @@ Names outside the receiver's namespaces are accepted: a manual rule can send any
 The CSV files of `-f` are the only data the tool writes. The reports themselves are not stored. Without `-f` nothing is written, and the results exist only in the terminal output.
 
 - One file holds the rows which were received first within one `CSV_ROTATE_INTERVAL`. The interval starts when the first such row arrives, and the file is named from that time in local time: `YYYY-MM-DD_hh-mm.csv`. No file is made while nothing arrives.
-- A later update of a row rewrites the file which holds the row, even an older one. So a row is in one file only.
+- A later update of a row rewrites the file which holds the row, even an older one. So a row is in one file only (exception: section 9).
 - The interval is counted from the time in the file name (to the minute).
 - A file is read back from its `name_tlv` column (the Base64 of the Name TLVs), not from the URI: a URI does not always convert back to the same Name.
 - A row which is found in two read files is kept in the newer one.
@@ -109,8 +108,6 @@ A row is final (`1`) once a part of a final report (`final` true) contained it; 
 | estimate | Estimated retrieval count (section 7), shown whenever it can be calculated, otherwise empty |
 | name_tlv | CSV only: Base64 of the Name TLVs |
 
-There are no total rows: sums over windows and routers are left to the analysis of the results.
-
 - Terminal: a readable table. While running, the changed rows are printed when a session completes or is dropped. Reports are cumulative, so a row can appear again with larger values.
 - `-f`: CSV files with the same columns (section 5).
 - No filtering by time or Name.
@@ -124,7 +121,7 @@ There are no total rows: sums over windows and routers are left to the analysis 
 
 Chunk file: one `<URI>,<number of chunks>` per line; lines starting with `#` are comments.
 
-- With the new option `-m chunk_file`, `cefputfile` appends a line to that file when it has published a file completely. Without the option it writes nothing. To be read by default, give it `~/cefcollectlog_chunks.csv`. This change to `cefputfile` is part of the implementation.
+- With the new option `-m chunk_file`, `cefputfile` appends a line to that file when it has published a file completely. Without the option it writes nothing. To be read by default, give it `~/cefcollectlog_chunks.csv`.
 - Lines can be added by hand, which is needed for contents published by other applications. If the publisher is on another machine, copy the lines to the receiver.
 - A URI matches a Contents Name exactly, compared as Name TLVs. For a Name listed twice, the last line wins.
 - The file is read again when the results are printed or saved.
@@ -148,6 +145,6 @@ Chunk file: one `<URI>,<number of chunks>` per line; lines starting with `#` are
 - Lost reports are not sent again (transfer design 1).
 - The estimate is wrong if the content under a Name is replaced by one with a different number of chunks.
 - Without `-f`, results are lost when the tool stops and the terminal output is gone.
-- Older files are not read back. A row which is updated after a restart, and whose file is older than that, appears again in the new file, so rows of the same window, router and Name in two files must not be added: the newer one replaces the older.
+- Older files are not read back, and a freed row is forgotten. A report for such a row makes it again in the new file. Rows of the same window, router and Name in two files must not be added: merge them as in 6.1 (the larger counts, and final if either is final).
 - A file is rewritten at every session. With very many rows in one file this delays the sessions; a shorter interval reduces it. Old files are never deleted.
 - TCP reports are not received yet.
