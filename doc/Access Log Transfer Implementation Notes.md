@@ -9,7 +9,7 @@ Companion to [Access Log Transfer Design.md](<Access Log Transfer Design.md>) ("
 | D1 | Cumulative snapshots stay, the receiver merges per Name by maximum, a capacity snapshot fires on "new entries since the last snapshot" | 2.3, 3 |
 | D2 | A restart clears all state; no boot identifier | 2.1 |
 | D3 | The report Name (`_system/access-log/report`) is excluded from tagging and recording | 2.4 |
-| D4 | Reflexive Forwarding session with a bounded Trigger Interest resend; scale problems are recorded as known limitations | 6.2, 9 |
+| D4 | Reflexive Forwarding session with a bounded Trigger Interest resend; scale problems are recorded as known limitations | 6.2, 8 |
 | D5 | TCP and other manual destinations are set in `cefnetd.conf` (`ACCESS_LOG_DEST`) | 5, 6.3 |
 | D6 | The destination is derived from the Contents Name (manual rules, then the first K components); the FIB is not used | 5 |
 | D7 | Windows are rotated in the main loop; no time thread; one transfer thread | 2.1, 4.1 |

@@ -95,3 +95,25 @@ plugin.conf is required only when plug-in libraries are used. It must be placed 
 | --------- | --------- | ----------- | ------- |
 | COMMON    | log       | Logging of plugin. yes=enabled, no=disabled|no|
 | TRANSPORT | samptp    | Sample transport plugin. yes=enabled, no=disabled|no|
+
+## 6. log_tag.yaml
+log_tag.yaml selects, by Contents Name, the content whose accesses are collected. It is placed in the configuration directory and is used on the Producer side only; routers need no entry. cefnetd reads it at start-up, so restart cefnetd after changing it. Without the file there are no entries.
+
+```yaml
+LCL:
+  - name: "ccnx:/example/content"
+    collect: false
+  - name: "ccnx:/example/video/*"
+    collect: true
+```
+
+| Key | Description |
+| --- | ----------- |
+| name | Contents Name in URI form. It must start with `ccnx:/`. A name matches exactly (case-sensitive, chunk number ignored). A name ending with `/*` matches every name under that prefix, at any depth. |
+| collect | `true` (or `1`): a Log Tag is attached to the Data when this node acts as the Producer for the name. Any other value, or no `collect` line: any Log Tag is removed from the Data. |
+
+- When several entries match, an exact name wins over a wildcard, and the longest prefix wins among wildcards. Between entries of the same name, `true` wins.
+- A node with no matching entry for a name handles it as a router.
+- The report Name of the access log (`/_system/access-log/report`) and Reflexive Forwarding session Data are never tagged, whatever the file says.
+- The file is read line by line, not by a full YAML parser. Only the `name` and `collect` lines are used; do not put a comment after a value on the same line.
+- Up to 128 entries are used. A further entry, a name without `ccnx:/`, or a name longer than 2047 bytes is ignored with a warning.
