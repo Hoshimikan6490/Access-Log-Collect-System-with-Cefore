@@ -1,15 +1,15 @@
 #!/bin/bash
-# cefore_clean.sh
+# cleanup.sh
 # Ceforeの古いビルドデータとインストール済みバイナリを削除する
 #
 # 使い方:
-#   ./cefore_clean.sh                        # バイナリ削除のみ
-#   ./cefore_clean.sh /path/to/cefore-0.12.0 # ソースツリーも合わせてclean
+#   ./cleanup.sh                        # カレントディレクトリのソースツリーもclean
+#   ./cleanup.sh /path/to/cefore-0.12.0 # 指定したソースツリーをclean
 #
 # 削除対象:
-#   - /usr/local/sbin/ 以下の cefnetd, csmgrd, conpubd
+#   - /usr/local/sbin/ 以下のデーモンと制御コマンド (cefnetd, cefctrl など)
 #   - /usr/local/bin/  以下の各種ツール・ユーティリティ
-#   - /usr/local/lib/  以下の libcefore*, libcsmgrd*
+#   - /usr/local/lib/  以下のCeforeのライブラリ
 #   - /tmp/cef_*.* /tmp/csmgr_*.* (残留ソケットファイル)
 #   - ソースツリー内のビルド生成物 (make distclean)
 #
@@ -77,6 +77,17 @@ stop_daemons() {
         info "csmgrd は動いていません"
     fi
 
+    if pgrep -x conpubd > /dev/null 2>&1; then
+        info "conpubd を停止します..."
+        sudo "${CEFORE_INSTALL_DIR}/bin/conpubdstop" 2>/dev/null \
+            || sudo pkill -x conpubd 2>/dev/null \
+            || true
+        sleep 1
+        ok "conpubd 停止"
+    else
+        info "conpubd は動いていません"
+    fi
+
     # 残留ソケットファイルを掃除
     local socks
     socks=$(find /tmp -maxdepth 1 -name 'cef_*.*' -o -name 'csmgr_*.*' 2>/dev/null || true)
@@ -93,12 +104,13 @@ remove_installed() {
 
     local removed=0
 
-    # --- sbin: デーモン ---
-    local daemons=(cefnetd csmgrd conpubd)
+    # --- sbin: デーモン・制御コマンド ---
+    local daemons=(cefnetd cefctrl csmgrd csmgrctrl conpubd conpubctrl)
     for f in "${daemons[@]}"; do
         local path="${CEFORE_INSTALL_DIR}/sbin/${f}"
         if [ -f "${path}" ]; then
-            sudo rm -f "${path}" && ok "削除: ${path}" && ((removed++)) || warn "削除失敗: ${path}"
+            # ((removed++)) は0のとき終了ステータス1になるため使わない
+            sudo rm -f "${path}" && ok "削除: ${path}" && removed=$((removed + 1)) || warn "削除失敗: ${path}"
         fi
     done
 
@@ -109,27 +121,30 @@ remove_installed() {
         cefputfile cefgetfile
         cefputstream cefgetstream cefgetchunk
         ccninfo cefinfo
-        cefsubfile cefpubfile
+        cefsubfile cefpubfile cefcollectlog
         csmgrdstart csmgrdstop csmgrstatus
         conpubdstart conpubdstop conpubstatus conpubreload
+        get_memory_info.sh
     )
     for f in "${tools[@]}"; do
         local path="${CEFORE_INSTALL_DIR}/bin/${f}"
         if [ -f "${path}" ]; then
-            sudo rm -f "${path}" && ok "削除: ${path}" && ((removed++)) || warn "削除失敗: ${path}"
+            sudo rm -f "${path}" && ok "削除: ${path}" && removed=$((removed + 1)) || warn "削除失敗: ${path}"
         fi
     done
 
-    # --- lib: 共有ライブラリ ---
+    # --- lib: ライブラリ ---
+    # libcef* は無関係なライブラリ (libcef.so など) にも一致するので使わない
     local lib_dir="${CEFORE_INSTALL_DIR}/lib"
     local libs
-    libs=$(find "${lib_dir}" -maxdepth 1 \( -name 'libcefore*' -o -name 'libcsmgrd*' \) 2>/dev/null || true)
+    libs=$(find "${lib_dir}" -maxdepth 1 \( -name 'libcefore*' -o -name 'libcef_plugin*' \
+        -o -name 'libcefnetd_*' -o -name 'libcsmgr*' -o -name 'libconpub*' \) 2>/dev/null || true)
     if [ -n "${libs}" ]; then
         echo "${libs}" | xargs sudo rm -f
-        ok "共有ライブラリ削除 (libcefore*, libcsmgrd*)"
-        ((removed++))
+        ok "ライブラリ削除"
+        removed=$((removed + 1))
     else
-        info "共有ライブラリは見つかりませんでした (${lib_dir})"
+        info "ライブラリは見つかりませんでした (${lib_dir})"
     fi
 
     # ldconfigを更新してキャッシュから消す
@@ -199,7 +214,7 @@ main() {
     echo "  削除対象:"
     echo "    ・cefnetd / csmgrd / conpubd（デーモン停止を含む）"
     echo "    ・各種ツール・ユーティリティ"
-    echo "    ・libcefore* / libcsmgrd*（共有ライブラリ）"
+    echo "    ・Ceforeのライブラリ"
     echo "    ・/tmp の残留ソケットファイル"
     if [ -n "${SRC_DIR}" ]; then
     echo "    ・ソースツリーのビルド生成物（make distclean）"
@@ -233,11 +248,7 @@ main() {
     else
         echo "  cd /path/to/cefore-0.12.0"
     fi
-    echo "  autoconf && automake"
-    echo "  ./configure --enable-cache --enable-csmgr"
-    echo "  make"
-    echo "  sudo make install"
-    echo "  sudo ldconfig"
+    echo "  ./build.sh"
     echo ""
 }
 
