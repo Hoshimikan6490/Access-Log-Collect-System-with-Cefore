@@ -832,6 +832,14 @@ int main (
 	cef_log_init2 (conf_path, 1/* for CEFNETD */);
 	cef_frame_init ();
 	for (i = 0 ; i < uri_num ; i++) {
+		size_t uri_len = strlen (uris[i]);
+
+		/* It would add an empty component, so no report would match */
+		if (uri_len > 0 && uris[i][uri_len - 1] == '/') {
+			printerr ("Invalid URI is specified (%s). It is illegal for a URI to end with /.\n",
+				uris[i]);
+			return (1);
+		}
 		if (reg_name_set (uris[i], &cl.reg[cl.reg_num]) < 0) {
 			printerr ("Invalid URI is specified (%s).\n", uris[i]);
 			return (1);

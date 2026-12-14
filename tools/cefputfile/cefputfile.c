@@ -839,14 +839,23 @@ chunk_file_append (
 	gid_t egid = getegid ();
 	FILE* ofp;
 	int err;
+	int no_eol = 0;
 
 	/* The tool may be installed set-user-ID: the file is written as the real user */
 	if (setegid (getgid ()) != 0 || seteuid (getuid ()) != 0) {
 		printerr("cannot drop the privileges, %s is not written.\n", path);
 		return;
 	}
-	ofp = fopen (path, "a");
-	err = (ofp == NULL || fprintf (ofp, "%s,"FMTU64"\n", uri, chunk_num) < 0);
+	ofp = fopen (path, "a+");
+	if (ofp != NULL) {
+		/* A file edited by hand may not end with a line break */
+		if (fseek (ofp, -1, SEEK_END) == 0) {
+			no_eol = (fgetc (ofp) != '\n');
+		}
+		fseek (ofp, 0, SEEK_END);
+	}
+	err = (ofp == NULL ||
+		fprintf (ofp, "%s%s,"FMTU64"\n", no_eol ? "\n" : "", uri, chunk_num) < 0);
 	/* The line is buffered: a write error may appear only here */
 	if (ofp != NULL && fclose (ofp) != 0) {
 		err = 1;

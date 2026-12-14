@@ -30,8 +30,8 @@
  Macros
  ****************************************************************************************/
 
-/* A router ID whose first byte became a full-width character (3 bytes in UTF-8)		*/
-#define CefC_CollectLog_Router_Max		(CefC_Max_Log_Tag_Size + 2)
+/* A router ID after router_defuse: a replaced byte takes 3 bytes in UTF-8			*/
+#define CefC_CollectLog_Router_Max		(CefC_Max_Log_Tag_Size * 3)
 #define CefC_CollectLog_Entry_Max		64		/* Max "contents" elements of one part		*/
 #define CefC_CollectLog_NamePool		4096	/* Decoded Names of one part				*/
 #define CefC_CollectLog_Bucket_Init		1024	/* Power of 2								*/
@@ -383,24 +383,40 @@ parse_entry (
 	return (0);
 }
 
-/* The router ID comes from the network: a first character which starts a formula in a
-   spreadsheet is replaced with its full-width form.  This is done on reception, so that the
-   row is the same one after the CSV file is read back */
+/* The router ID comes from the network.  A control character is replaced with its Unicode
+   control picture, and a first character which starts a formula in a spreadsheet with a
+   look-alike which has no full-width or compatibility mapping back to it.  This is done on
+   reception, so that the row is the same one after the CSV file is read back */
 static void
 router_defuse (
 	char* router							/* [CefC_CollectLog_Router_Max + 1]			*/
 ) {
 	static const char heads[] = "=+-@";
-	static const char* const wide[] = {	/* U+FF1D, U+FF0B, U+FF0D, U+FF20 */
-		"\xef\xbc\x9d", "\xef\xbc\x8b", "\xef\xbc\x8d", "\xef\xbc\xa0"
+	static const char* const alikes[] = {	/* U+A78A, U+2795, U+2010, U+24D0 */
+		"\xea\x9e\x8a", "\xe2\x9e\x95", "\xe2\x80\x90", "\xe2\x93\x90"
 	};
-	const char* p;
+	char out[CefC_CollectLog_Router_Max + 1];
+	size_t n = 0;
+	const char* s;
 
-	if (router[0] == '\0' || (p = strchr (heads, router[0])) == NULL) {
-		return;
+	for (s = router ; *s != '\0' ; s++) {
+		unsigned char c = (unsigned char) *s;
+		const char* p;
+
+		if (c < 0x20 || c == 0x7f) {
+			/* U+2400 - U+241F, and U+2421 for DEL */
+			out[n++] = (char) 0xe2;
+			out[n++] = (char) 0x90;
+			out[n++] = (char) ((c == 0x7f) ? 0xa1 : 0x80 + c);
+		} else if (s == router && (p = strchr (heads, c)) != NULL) {
+			memcpy (&out[n], alikes[p - heads], 3);
+			n += 3;
+		} else {
+			out[n++] = (char) c;
+		}
 	}
-	memmove (&router[3], &router[1], strlen (&router[1]) + 1);
-	memcpy (router, wide[p - heads], 3);
+	out[n] = '\0';
+	strcpy (router, out);
 }
 
 static int
@@ -604,7 +620,7 @@ cef_collectlog_table_destroy (
 	free (tbl);
 }
 
-/* <csv_dir>/YYYY-MM-DD_hh-mm.csv in local time.  An existing file is never overwritten:
+/* <csv_dir>/YYYY-MM-DD_hh-mm.csv in UTC.  An existing file is never overwritten:
    if the name is taken, *start_us moves on to the next free minute */
 static char*
 period_path (
@@ -618,7 +634,7 @@ period_path (
 		time_t t = (time_t) (*start_us / 1000000ULL);
 		struct tm tm;
 
-		if (localtime_r (&t, &tm) == NULL ||
+		if (gmtime_r (&t, &tm) == NULL ||
 			strftime (stamp, sizeof (stamp), "%Y-%m-%d_%H-%M", &tm) == 0 ||
 			snprintf (path, sizeof (path), "%s/%s.csv", dir, stamp) >= (int) sizeof (path)) {
 			return (NULL);
@@ -1163,8 +1179,7 @@ csv_name_time (
 	}
 	tm.tm_year -= 1900;
 	tm.tm_mon -= 1;
-	tm.tm_isdst = -1;
-	t = mktime (&tm);
+	t = timegm (&tm);
 
 	return ((t < 0) ? 0 : (uint64_t) t * 1000000ULL);
 }
@@ -1300,6 +1315,10 @@ chunk_file_load (
 			continue;
 		}
 		*comma = '\0';
+		/* A trailing '/' would add an empty component, which no Contents Name has */
+		for (i = strlen (line) ; i > 0 && line[i - 1] == '/' ; i--) {
+			line[i - 1] = '\0';
+		}
 		/* strtoull would take "-5" as a huge number */
 		if (comma[1] < '0' || comma[1] > '9') {
 			continue;
@@ -1335,19 +1354,6 @@ format_time (
 		strftime (out, CefC_CollectLog_Time_Len, "%Y-%m-%dT%H:%M:%SZ", &tm) == 0) {
 		strcpy (out, "-");
 	}
-}
-
-/* The router ID comes from the network: control characters are not written out */
-static void
-router_text (
-	const char* router,
-	char* out
-) {
-	for ( ; *router != '\0' ; router++, out++) {
-		unsigned char c = (unsigned char) *router;
-		*out = (c < 0x20 || c == 0x7f) ? '?' : (char) c;
-	}
-	*out = '\0';
 }
 
 static void
@@ -1402,7 +1408,6 @@ rows_write (
 		char end[CefC_CollectLog_Time_Len];
 		char first[CefC_CollectLog_Time_Len];
 		char last[CefC_CollectLog_Time_Len];
-		char router[CefC_CollectLog_Router_Max + 1];
 		char est[64];
 		char b64[CefC_CollectLog_B64_Max + 1];
 
@@ -1410,12 +1415,11 @@ rows_write (
 		format_time (r->window_end, end);
 		format_time (r->first_ts, first);
 		format_time (r->last_ts, last);
-		router_text (r->router, router);
 		format_estimate (r->data, n->chunks, est, sizeof (est));
 
 		if (csv) {
 			fprintf (fp, "%s,%s,", start, end);
-			csv_field (fp, router);
+			csv_field (fp, r->router);
 			fputc (',', fp);
 			csv_field (fp, n->uri);
 			EVP_EncodeBlock ((unsigned char*) b64, n->name, n->name_len);
@@ -1424,7 +1428,7 @@ rows_write (
 				first, last, r->final, est, b64);
 		} else {
 			fprintf (fp, "%-20s %-20s %-20s %10llu %6llu %-20s %-20s %5d %10s %s\n",
-				start, end, router,
+				start, end, r->router,
 				(unsigned long long) r->data, (unsigned long long) r->faces,
 				first, last, r->final, est, n->uri);
 		}
