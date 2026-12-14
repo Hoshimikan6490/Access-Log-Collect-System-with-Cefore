@@ -22,7 +22,7 @@ A resident tool in C under `tools/cefcollectlog/`, using `libcefore`. It runs in
 | `-m` | File of the chunk counts (section 7). | `CHUNK_FILE` |
 | `-d`, `-p` | Same as the other Cefore tools. | |
 
-Like the other tools it is installed set-user-ID, so that it can connect to cefnetd. It drops these rights right after connecting: every file is read and written as the user who started it. Messages go to standard error and results to standard output.
+Like the other tools it is installed set-user-ID, so that it can connect to cefnetd. It drops these rights right after connecting: every file is read and written as the user who started it. Messages go to standard error and results to standard output; messages of the Cefore library go to standard output, as in the other tools.
 
 ### 2.1 Configuration File
 
@@ -72,7 +72,7 @@ Names outside the receiver's namespaces are accepted: a manual rule can send any
 
 The CSV files of `-f` are the only data the tool writes. The reports themselves are not stored. Without `-f` nothing is written, and the results exist only in the terminal output.
 
-- One file holds the rows which were received first within one `CSV_ROTATE_INTERVAL`. The interval starts when the first such row arrives, and the file is named from that time in local time: `YYYY-MM-DD_hh-mm.csv`. No file is made while nothing arrives.
+- One file holds the rows which were received first within one `CSV_ROTATE_INTERVAL`. The interval starts when the first such row arrives, and the file is named from that time in UTC: `YYYY-MM-DD_hh-mm.csv`. No file is made while nothing arrives.
 - A later update of a row rewrites the file which holds the row, even an older one. So a row is in one file only (exception: section 9).
 - The rows of a file are in the order in which they were first received. An update does not move a row.
 - The interval is counted from the time in the file name (to the minute).
@@ -100,7 +100,7 @@ A row is final (`1`) once a part of a final report (`final` true) contained it; 
 | Column | Content |
 | --- | --- |
 | window start, window end | UTC, ISO 8601 |
-| router | `router_id` (the router's `LOG_TAG_NAME`). A first character `=`, `+`, `-` or `@` is replaced on reception with its full-width form (`＝`, `＋`, `－`, `＠`), so that a spreadsheet does not take it as a formula. Some spreadsheets in Japanese environments may also accept the full-width forms as formulas. |
+| router | `router_id` (the router's `LOG_TAG_NAME`). It is replaced on reception as follows: a first character `=`, `+`, `-` or `@` becomes `꞊` (U+A78A), `➕` (U+2795), `‐` (U+2010) or `ⓐ` (U+24D0), so that a spreadsheet does not take it as a formula; an ASCII control character becomes its control picture (U+2400 to U+241F, U+2421 for DEL). |
 | name | URI of the Contents Name |
 | data | `data_return_count` |
 | faces | `unique_face_count` |
@@ -138,7 +138,7 @@ Chunk file: one `<URI>,<number of chunks>` per line; lines starting with `#` are
 | `config/cefcollectlog.conf.def` | Template of the configuration file |
 | `tools/cefputfile/cefputfile.c` | The `-m` option |
 
-`configure.ac` and `tools/Makefile.am` list the new directory; `configure` and `Makefile.in` have to be regenerated. The tool needs `REFLEXIVE_FORWARDING`.
+The tool needs `REFLEXIVE_FORWARDING`.
 
 ## 9. Limitations
 
