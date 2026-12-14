@@ -76,6 +76,7 @@ The CSV files of `-f` are the only data the tool writes. The reports themselves 
 - A later update of a row rewrites the file which holds the row, even an older one. So a row is in one file only (exception: section 9).
 - The rows of a file are in the order in which they were first received. An update does not move a row.
 - The interval is counted from the time in the file name (to the minute).
+- A file is UTF-8 with a BOM, so that Excel reads it as UTF-8.
 - A file is read back from its `name_tlv` column (the Base64 of the Name TLVs), not from the URI: a URI does not always convert back to the same Name.
 - A row which is found in two read files is kept in the newer one.
 - After a restart, files whose interval has not passed, or passed less than 10 minutes ago, are read back and continued. So a restart within the interval goes on in the same file. The whole file is rewritten from memory, which is why it has to be read first.

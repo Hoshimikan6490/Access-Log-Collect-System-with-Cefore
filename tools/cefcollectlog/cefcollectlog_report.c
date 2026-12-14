@@ -1472,6 +1472,8 @@ period_write (
 	if (fp == NULL) {
 		return (-1);
 	}
+	/* BOM: without it Excel does not read the file as UTF-8 */
+	fputs ("\xef\xbb\xbf", fp);
 	rows_write (fp, &p->rows, 1);
 	err = (ferror (fp) || fflush (fp) != 0 || fsync (fileno (fp)) != 0);
 	if (fclose (fp) != 0 || err) {
