@@ -82,7 +82,7 @@ The CSV files of `-f` are the only data the tool writes. The reports themselves 
 - A file which cannot be read back (for example, edited by hand) is left as it is. A new file never overwrites an existing one: if its name is taken, it is named with the next free minute.
 - The directory is created if it is missing; its parent must exist.
 - A file is replaced as a whole when a session completes or is dropped, and when the tool stops. It is synchronized (`fsync`) before the Trigger Data is sent, so the data of every session reported as complete to the sender survives a crash of the receiver machine. If a file cannot be written, no Trigger Data is sent.
-- Rows are freed from memory when their file's interval has passed and, for every row of the file, 10 minutes have passed since its window end and its last update. A report arriving after that makes a new row in the current file.
+- Rows are freed from memory when their file's interval has passed and, for every row of the file, 10 minutes have passed since its window end and its last update. A report arriving after that makes a new row in the current file. A Contents Name is freed with its last row.
 - One directory is used by one running receiver.
 
 ## 6. Merge and Output
@@ -100,7 +100,7 @@ A row is final (`1`) once a part of a final report (`final` true) contained it; 
 | Column | Content |
 | --- | --- |
 | window start, window end | UTC, ISO 8601 |
-| router | `router_id` (the router's `LOG_TAG_NAME`) |
+| router | `router_id` (the router's `LOG_TAG_NAME`). A first character `=`, `+`, `-` or `@` is replaced on reception with its full-width form (`＝`, `＋`, `－`, `＠`), so that a spreadsheet does not take it as a formula. Some spreadsheets in Japanese environments may also accept the full-width forms as formulas. |
 | name | URI of the Contents Name |
 | data | `data_return_count` |
 | faces | `unique_face_count` |
@@ -120,7 +120,7 @@ A row is final (`1`) once a part of a final report (`final` true) contained it; 
 - A row of one router and window uses the `data` of that row. It is only a guide, since one retrieval may span two windows and then counts as a fraction in each.
 - For a value over several windows or routers, add up `data` before dividing (transfer design 2.3).
 
-Chunk file: one `<URI>,<number of chunks>` per line; lines starting with `#` are comments.
+Chunk file: one `<URI>,<number of chunks>` per line; lines starting with `#` are comments. The number is a positive decimal integer; a line with another value is ignored.
 
 - With the new option `-m chunk_file`, `cefputfile` appends a line to that file when it has published a file completely. Without the option it writes nothing. To be read by default, give it `~/cefcollectlog_chunks.csv`.
 - Lines can be added by hand, which is needed for contents published by other applications. If the publisher is on another machine, copy the lines to the receiver.

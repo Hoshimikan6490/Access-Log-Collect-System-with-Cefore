@@ -162,6 +162,10 @@ reg_name_set (
 	int len, sl, x;
 	int found = 0;
 
+	/* The conversion would overflow the stack, maybe with the set-user-ID rights */
+	if (!cef_collectlog_uri_fits (uri)) {
+		return (-1);
+	}
 	name = (unsigned char*) malloc (CefC_Max_Length);
 	if (name == NULL) {
 		return (-1);

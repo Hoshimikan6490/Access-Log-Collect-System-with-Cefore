@@ -15,6 +15,14 @@
 
 typedef struct CefT_CollectLog_Table CefT_CollectLog_Table;
 
+/*--------------------------------------------------------------------------------------
+	Checks a URI before cef_frame_conversion_uri_to_name
+----------------------------------------------------------------------------------------*/
+int											/* 1: the URI can be converted				*/
+cef_collectlog_uri_fits (
+	const char* uri
+);
+
 CefT_CollectLog_Table*						/* Returns NULL if it fails					*/
 cef_collectlog_table_create (
 	const char* csv_dir,					/* NULL: the results are not saved			*/

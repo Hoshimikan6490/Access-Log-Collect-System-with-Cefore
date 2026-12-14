@@ -30,6 +30,8 @@
  Macros
  ****************************************************************************************/
 
+/* A router ID whose first byte became a full-width character (3 bytes in UTF-8)		*/
+#define CefC_CollectLog_Router_Max		(CefC_Max_Log_Tag_Size + 2)
 #define CefC_CollectLog_Entry_Max		64		/* Max "contents" elements of one part		*/
 #define CefC_CollectLog_NamePool		4096	/* Decoded Names of one part				*/
 #define CefC_CollectLog_Bucket_Init		1024	/* Power of 2								*/
@@ -55,13 +57,14 @@ typedef struct _CefT_CollectLog_Name {
 	unsigned char*	name;				/* Name TLVs									*/
 	char*			uri;
 	uint64_t		chunks;				/* Number of chunks (0: unknown)				*/
+	size_t			row_num;			/* Rows of this Name							*/
 } CefT_CollectLog_Name;
 
 typedef struct _CefT_CollectLog_Row {
 	struct _CefT_CollectLog_Row*	next;
 	uint32_t		hashv;
 	CefT_CollectLog_Name*	name;
-	char			router[CefC_Max_Log_Tag_Size + 1];
+	char			router[CefC_CollectLog_Router_Max + 1];
 	uint64_t		window_start;
 	uint64_t		window_end;
 	uint64_t		data;
@@ -113,7 +116,7 @@ typedef struct {
 } CefT_CollectLog_Entry;
 
 typedef struct {
-	char					router[CefC_Max_Log_Tag_Size + 1];
+	char					router[CefC_CollectLog_Router_Max + 1];
 	uint64_t				window_start;
 	uint64_t				window_end;
 	int						final;
@@ -380,6 +383,26 @@ parse_entry (
 	return (0);
 }
 
+/* The router ID comes from the network: a first character which starts a formula in a
+   spreadsheet is replaced with its full-width form.  This is done on reception, so that the
+   row is the same one after the CSV file is read back */
+static void
+router_defuse (
+	char* router							/* [CefC_CollectLog_Router_Max + 1]			*/
+) {
+	static const char heads[] = "=+-@";
+	static const char* const wide[] = {	/* U+FF1D, U+FF0B, U+FF0D, U+FF20 */
+		"\xef\xbc\x9d", "\xef\xbc\x8b", "\xef\xbc\x8d", "\xef\xbc\xa0"
+	};
+	const char* p;
+
+	if (router[0] == '\0' || (p = strchr (heads, router[0])) == NULL) {
+		return;
+	}
+	memmove (&router[3], &router[1], strlen (&router[1]) + 1);
+	memcpy (router, wide[p - heads], 3);
+}
+
 static int
 parse_part (
 	const char* text,
@@ -419,7 +442,11 @@ parse_part (
 			}
 			break;
 		case 1:
-			res = js_string (&js, part->router, sizeof (part->router));
+			/* The limit of the sender, not the size of the buffer */
+			res = js_string (&js, part->router, CefC_Max_Log_Tag_Size + 1);
+			if (res >= 0) {
+				router_defuse (part->router);
+			}
 			break;
 		case 3:
 			res = js_uint (&js, &part->window_start);
@@ -743,6 +770,24 @@ name_get (
 	return (n);
 }
 
+/* Frees a Name which has no row any more */
+static void
+name_remove (
+	CefT_CollectLog_Table* tbl,
+	CefT_CollectLog_Name* n
+) {
+	CefT_CollectLog_Name** np = &tbl->names[n->hashv & (tbl->name_bucket_num - 1)];
+
+	while (*np != n) {
+		np = &(*np)->next;
+	}
+	*np = n->next;
+	tbl->name_num--;
+	free (n->name);
+	free (n->uri);
+	free (n);
+}
+
 /* Finds a row, or makes an empty one in the period (NULL: the current period) */
 static CefT_CollectLog_Row*
 row_get (
@@ -789,6 +834,7 @@ row_get (
 		return (NULL);
 	}
 	tbl->row_num++;
+	name->row_num++;
 	r->next = tbl->rows[h & (tbl->row_bucket_num - 1)];
 	tbl->rows[h & (tbl->row_bucket_num - 1)] = r;
 	*created = 1;
@@ -916,7 +962,7 @@ cef_collectlog_table_merge_part (
 typedef struct {
 	uint64_t	window_start;
 	uint64_t	window_end;
-	char		router[CefC_Max_Log_Tag_Size + 1];
+	char		router[CefC_CollectLog_Router_Max + 1];
 	unsigned char	name[CefC_CollectLog_Dec_Max];
 	int			name_len;
 	uint64_t	data;
@@ -1193,8 +1239,8 @@ cef_collectlog_table_csv_load (
  ****************************************************************************************/
 
 /* cef_frame_conversion_uri_to_name does not check these lengths itself */
-static int
-uri_fits (
+int
+cef_collectlog_uri_fits (
 	const char* uri
 ) {
 	if (strlen (uri) >= CefC_NAME_BUFSIZ) {
@@ -1254,8 +1300,14 @@ chunk_file_load (
 			continue;
 		}
 		*comma = '\0';
+		/* strtoull would take "-5" as a huge number */
+		if (comma[1] < '0' || comma[1] > '9') {
+			continue;
+		}
+		errno = 0;
 		chunks = strtoull (comma + 1, &endp, 10);
-		if (*endp != '\0' || chunks == 0 || !uri_fits (line)) {
+		if (*endp != '\0' || errno == ERANGE || chunks == 0 ||
+			!cef_collectlog_uri_fits (line)) {
 			continue;
 		}
 		len = cef_frame_conversion_uri_to_name (line, name);
@@ -1350,7 +1402,7 @@ rows_write (
 		char end[CefC_CollectLog_Time_Len];
 		char first[CefC_CollectLog_Time_Len];
 		char last[CefC_CollectLog_Time_Len];
-		char router[CefC_Max_Log_Tag_Size + 1];
+		char router[CefC_CollectLog_Router_Max + 1];
 		char est[64];
 		char b64[CefC_CollectLog_B64_Max + 1];
 
@@ -1513,6 +1565,9 @@ cef_collectlog_table_prune (
 			}
 			*rp = r->next;
 			tbl->row_num--;
+			if (--r->name->row_num == 0) {
+				name_remove (tbl, r->name);
+			}
 		}
 		*pp = p->next;
 		period_destroy (p);
