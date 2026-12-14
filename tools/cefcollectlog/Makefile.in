@@ -142,7 +142,8 @@ am_cefcollectlog_OBJECTS = cefcollectlog-cefcollectlog.$(OBJEXT) \
 	cefcollectlog-cefcollectlog_report.$(OBJEXT)
 cefcollectlog_OBJECTS = $(am_cefcollectlog_OBJECTS)
 am__DEPENDENCIES_1 =
-cefcollectlog_DEPENDENCIES = $(am__DEPENDENCIES_1) $(am__DEPENDENCIES_1)
+cefcollectlog_DEPENDENCIES = $(am__DEPENDENCIES_1) \
+	$(am__DEPENDENCIES_1)
 AM_V_lt = $(am__v_lt_@AM_V@)
 am__v_lt_ = $(am__v_lt_@AM_DEFAULT_V@)
 am__v_lt_0 = --silent
@@ -334,8 +335,8 @@ top_builddir = @top_builddir@
 top_srcdir = @top_srcdir@
 AM_CPPFLAGS = -I$(top_srcdir)/src/include
 cefcollectlog_LDFLAGS = -L$(top_srcdir)/src/lib/
-cefcollectlog_LDADD = -lcefore $(am__append_1) $(am__append_2) -lpthread \
-	-ldl
+cefcollectlog_LDADD = -lcefore $(am__append_1) $(am__append_2) \
+	-lpthread -ldl
 cefcollectlog_CFLAGS = $(AM_CPPFLAGS) $(am__append_3)
 cefcollectlog_SOURCES = cefcollectlog.c cefcollectlog_report.c cefcollectlog_report.h
 DESTDIR = $(CEFORE_DIR_PATH)
@@ -623,7 +624,7 @@ clean-am: clean-binPROGRAMS clean-generic clean-libtool mostlyclean-am
 
 distclean: distclean-am
 		-rm -f ./$(DEPDIR)/cefcollectlog-cefcollectlog.Po
-		-rm -f ./$(DEPDIR)/cefcollectlog-cefcollectlog_report.Po
+	-rm -f ./$(DEPDIR)/cefcollectlog-cefcollectlog_report.Po
 	-rm -f Makefile
 distclean-am: clean-am distclean-compile distclean-generic \
 	distclean-tags
@@ -671,7 +672,7 @@ installcheck-am:
 
 maintainer-clean: maintainer-clean-am
 		-rm -f ./$(DEPDIR)/cefcollectlog-cefcollectlog.Po
-		-rm -f ./$(DEPDIR)/cefcollectlog-cefcollectlog_report.Po
+	-rm -f ./$(DEPDIR)/cefcollectlog-cefcollectlog_report.Po
 	-rm -f Makefile
 maintainer-clean-am: distclean-am maintainer-clean-generic
 
