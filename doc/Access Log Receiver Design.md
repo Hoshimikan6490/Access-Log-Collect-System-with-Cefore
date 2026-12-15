@@ -36,6 +36,7 @@ Without a `uri` the tool does not connect to cefnetd, so cefnetd need not run; `
 | `CSV_DIR` | Directory used by `-f` without a directory. | `~/AccessLog` |
 | `CSV_ROTATE_INTERVAL` | Seconds after which a new CSV file is started; 60 to 2592000. | `3600` |
 | `TCP_LISTEN` | Where TCP reports are received (section 4.2). It can be specified only once and has no command line argument. | none (TCP off) |
+| `TCP_MAX_CONNECTIONS` | Concurrent TCP connections; 1 to 1000. | `64` |
 
 ## 3. Receiving Address
 
@@ -81,8 +82,8 @@ The address is one of the receiver's own, the one the routers name in `ACCESS_LO
 
 | Item | Value |
 | --- | --- |
-| Concurrent connections | 64. A further one is closed at once, and that report is lost. |
-| Closing a connection | When the router closes it, when nothing arrives for 10 seconds, or when a length is larger than 4096. The parts already received are kept. |
+| Concurrent connections | `TCP_MAX_CONNECTIONS` (default 64). A further one is closed at once, and that report is lost. |
+| Closing a connection | When the router closes it, when nothing arrives for 10 seconds, when it has been open for 60 seconds (a router sends a report within 10), or when a length is larger than 4096. The parts already received are kept. |
 | Acknowledgement | None: the router does not learn whether the report was saved. |
 | Access control | None. Restrict it with `TCP_LISTEN` or a firewall. |
 
@@ -91,6 +92,12 @@ The results are saved when a connection closes.
 ### 4.3 Checks on a Part
 
 ICN and TCP parts are checked alike. A part is used only if it is at most 4096 bytes, has no line break, is JSON of the expected types with `schema_version` 1, and every `name` is Base64 of valid Name TLVs. Otherwise it is discarded with a warning; the session or connection continues (a session counts the chunk as received).
+
+A part whose window times are implausible is discarded in the same way. The clocks of the routers and the receiver must be synchronized. A part is discarded if any of these is true:
+
+- `window_start` is more than 5 minutes in the future. `window_end` is not used for this, because the window of a capacity report has not ended yet.
+- `window_end` is more than 24 hours in the past.
+- The window is longer than 86400 seconds, the maximum of `ACCESS_LOG_WINDOW`.
 
 Names outside the receiver's namespaces are accepted: a manual rule can send any content prefix to this receiver.
 
@@ -104,7 +111,7 @@ The CSV files of `-f` are the only data the tool writes. The reports themselves 
 - The interval is counted from the time in the file name (to the minute).
 - A file is UTF-8 with a BOM, so that Excel reads it as UTF-8.
 - A file is read back from its `name_tlv` column (the Base64 of the Name TLVs), not from the URI: a URI does not always convert back to the same Name.
-- A row which is found in two read files is kept in the newer one.
+- A row which is found in two read files is kept in the newer one, and the older file is written without it the next time the files are saved.
 - After a restart, files whose interval has not passed, or passed less than 10 minutes ago, are read back and continued. So a restart within the interval goes on in the same file. The whole file is rewritten from memory, which is why it has to be read first.
 - A file which cannot be read back (for example, edited by hand) is left as it is. A new file never overwrites an existing one: if its name is taken, it is named with the next free minute.
 - The directory is created if it is missing; its parent must exist.
@@ -127,7 +134,7 @@ A row is final (`1`) once a part of a final report (`final` true) contained it; 
 | Column | Content |
 | --- | --- |
 | window start, window end | UTC, ISO 8601 |
-| router | `router_id` (the router's `LOG_TAG_NAME`). It is replaced on reception as follows: a first character `=`, `+`, `-` or `@` becomes `꞊` (U+A78A), `➕` (U+2795), `‐` (U+2010) or `ⓐ` (U+24D0), so that a spreadsheet does not take it as a formula; an ASCII control character becomes its control picture (U+2400 to U+241F, U+2421 for DEL). |
+| router | `router_id` (the router's `LOG_TAG_NAME`). It is replaced on reception as follows: a first character `=`, `+`, `-` or `@` becomes `꞊` (U+A78A), `➕` (U+2795), `‐` (U+2010) or `ⓐ` (U+24D0), so that a spreadsheet does not take it as a formula; an ASCII control character becomes its control picture (U+2400 to U+241F, U+2421 for DEL); a C1 control character (U+0080 to U+009F) and a byte which is not valid UTF-8 become U+FFFD. |
 | name | URI of the Contents Name |
 | data | `data_return_count` |
 | faces | `unique_face_count` |

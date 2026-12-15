@@ -57,7 +57,11 @@
 #define CefC_CollectLog_Poll_Ms			100
 #define CefC_CollectLog_RxBuf_Size		(CefC_Max_Msg_Size * 16)
 #define CefC_CollectLog_Rnp_TlvLen		(CefC_S_TLF + CefC_RNP_Len)
-#define CefC_CollectLog_Conn_Max		64		/* Concurrent TCP connections			*/
+#define CefC_CollectLog_Conn_Def		64		/* TCP_MAX_CONNECTIONS					*/
+#define CefC_CollectLog_Conn_Limit		1000	/* Below the usual limit of open files	*/
+/* A connection is closed after this time even if data arrives: a router sends one
+   report within 10 seconds															*/
+#define CefC_CollectLog_Conn_Life_Us	60000000ULL
 #define CefC_CollectLog_Len_Size		4		/* Length field before a part on TCP	*/
 #define CefC_CollectLog_Port_Min		1024	/* Lower ports need root				*/
 
@@ -100,6 +104,7 @@ typedef struct {
 	int				used;
 	int				sock;
 	uint32_t		part_num;				/* Parts which were received				*/
+	uint64_t		start_us;				/* When it was accepted						*/
 	uint64_t		last_rx_us;
 	size_t			len;					/* Bytes in buf								*/
 	unsigned char	buf[CefC_CollectLog_Len_Size + CefC_CollectLog_Part_Max];
@@ -112,7 +117,10 @@ typedef struct {
 	int				reg_num;				/* 0: nothing is received by ICN			*/
 	CefT_Client_Handle		fhdl;			/* 0: not connected to cefnetd				*/
 	int				tcp_sock;				/* Listening socket, -1: TCP is off			*/
-	CefT_CollectLog_Conn	conn[CefC_CollectLog_Conn_Max];
+	CefT_CollectLog_Conn*	conn;			/* [conn_max]								*/
+	int				conn_max;				/* TCP_MAX_CONNECTIONS						*/
+	struct pollfd*	pfd;					/* [2 + conn_max]							*/
+	CefT_CollectLog_Conn**	polled;			/* [conn_max]								*/
 	uint64_t		conn_warn_us;
 #ifdef REFLEXIVE_FORWARDING
 	/* Frames from cefnetd */
@@ -274,7 +282,8 @@ config_read (
 	char* chunk_file,					/* [PATH_MAX]								*/
 	char* csv_dir,						/* [PATH_MAX]								*/
 	uint32_t* rotate_sec,
-	char* tcp_listen					/* [PATH_MAX], empty: TCP is off			*/
+	char* tcp_listen,					/* [PATH_MAX], empty: TCP is off			*/
+	int* conn_max
 ) {
 	char path[PATH_MAX];
 	char line[PATH_MAX + 64];
@@ -335,6 +344,17 @@ config_read (
 			} else {
 				strcpy (tcp_listen, val);
 			}
+		} else if (strcmp (key, "TCP_MAX_CONNECTIONS") == 0) {
+			char* endp;
+			long num = strtol (val, &endp, 10);
+
+			if (*endp != '\0' || num < 1 || num > CefC_CollectLog_Conn_Limit) {
+				printerr ("TCP_MAX_CONNECTIONS of %s must be from 1 to %d\n",
+					path, CefC_CollectLog_Conn_Limit);
+				res = -1;
+			} else {
+				*conn_max = (int) num;
+			}
 		} else {
 			printwarn ("unknown parameter %s of %s is ignored\n", key, path);
 		}
@@ -374,6 +394,11 @@ part_accept (
 		return (0);
 	}
 	res = cef_collectlog_table_merge_part (cl->tbl, (const char*) payload, len, now);
+	if (res == -3) {
+		printwarn ("a part with an implausible window time is discarded, "
+			"check the clocks of the router and of this machine\n");
+		return (0);
+	}
 	if (res == -1) {
 		printwarn ("an invalid part is discarded\n");
 		return (0);
@@ -419,7 +444,7 @@ tcp_bind (
 			setsockopt (sock, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof (off));
 		}
 		if (bind (sock, ai->ai_addr, ai->ai_addrlen) != 0 ||
-			listen (sock, CefC_CollectLog_Conn_Max) != 0 ||
+			listen (sock, SOMAXCONN) != 0 ||
 			fcntl (sock, F_SETFL, O_NONBLOCK) != 0) {
 			err = errno;
 			close (sock);
@@ -532,7 +557,7 @@ tcp_accept (
 	if (sock < 0) {
 		return;
 	}
-	for (i = 0 ; i < CefC_CollectLog_Conn_Max && c == NULL ; i++) {
+	for (i = 0 ; i < cl->conn_max && c == NULL ; i++) {
 		if (!cl->conn[i].used) {
 			c = &cl->conn[i];
 		}
@@ -540,7 +565,7 @@ tcp_accept (
 	if (c == NULL || fcntl (sock, F_SETFL, O_NONBLOCK) != 0) {
 		if (now - cl->conn_warn_us >= CefC_CollectLog_Warn_Us) {
 			printwarn ("a TCP connection is refused (at most %d at once)\n",
-				CefC_CollectLog_Conn_Max);
+				cl->conn_max);
 			cl->conn_warn_us = now;
 		}
 		close (sock);
@@ -550,6 +575,7 @@ tcp_accept (
 	c->sock = sock;
 	c->part_num = 0;
 	c->len = 0;
+	c->start_us = now;
 	c->last_rx_us = now;
 }
 
@@ -1018,15 +1044,15 @@ receive_loop (
 
 	while (app_running_f) {
 		/* cefnetd, the listening socket and the TCP connections */
-		struct pollfd pfd[2 + CefC_CollectLog_Conn_Max];
-		CefT_CollectLog_Conn* polled[CefC_CollectLog_Conn_Max];
+		struct pollfd* pfd = cl->pfd;
+		CefT_CollectLog_Conn** polled = cl->polled;
 		int nfds = 0;
 		int listen_idx = -1;
 		int conn_idx;
 		int conn_num = 0;
 		uint64_t now;
 
-		memset (pfd, 0, sizeof (pfd));
+		memset (pfd, 0, sizeof (*pfd) * (size_t) (2 + cl->conn_max));
 		if (cl->reg_num > 0) {
 			pfd[nfds].fd = ((CefT_Connect*) cl->fhdl)->sock;
 			pfd[nfds++].events = POLLIN;
@@ -1037,7 +1063,7 @@ receive_loop (
 			pfd[nfds++].events = POLLIN;
 		}
 		conn_idx = nfds;
-		for (i = 0 ; i < CefC_CollectLog_Conn_Max ; i++) {
+		for (i = 0 ; i < cl->conn_max ; i++) {
 			if (cl->conn[i].used) {
 				polled[conn_num++] = &cl->conn[i];
 				pfd[nfds].fd = cl->conn[i].sock;
@@ -1059,10 +1085,19 @@ receive_loop (
 		for (i = 0 ; i < conn_num ; i++) {
 			CefT_CollectLog_Conn* c = polled[i];
 
-			if (pfd[conn_idx + i].revents != 0) {
+			/* Also read before an idle connection is closed: data may have arrived after
+			   poll, while this loop was busy saving the results */
+			if (pfd[conn_idx + i].revents != 0 ||
+				now >= c->last_rx_us + CefC_CollectLog_Idle_Us) {
 				tcp_conn_read (cl, c, now);
-			} else if (now > c->last_rx_us && now - c->last_rx_us >= CefC_CollectLog_Idle_Us) {
+			}
+			if (!c->used) {
+				continue;
+			}
+			if (now >= c->last_rx_us + CefC_CollectLog_Idle_Us) {
 				tcp_conn_close (cl, c, "nothing was received");
+			} else if (now >= c->start_us + CefC_CollectLog_Conn_Life_Us) {
+				tcp_conn_close (cl, c, "it was open too long");
 			}
 		}
 		if (listen_idx >= 0 && pfd[listen_idx].revents != 0) {
@@ -1083,7 +1118,7 @@ receive_loop (
 
 end:
 	/* The parts of the open connections are saved by the caller */
-	for (i = 0 ; i < CefC_CollectLog_Conn_Max ; i++) {
+	for (i = 0 ; i < cl->conn_max ; i++) {
 		if (cl->conn[i].used) {
 			close (cl->conn[i].sock);
 			cl->conn[i].used = 0;
@@ -1170,6 +1205,7 @@ int main (
 		*val = argv[++i];
 	}
 	cl.tcp_sock = -1;
+	cl.conn_max = CefC_CollectLog_Conn_Def;
 	if (conf_dir != NULL) {
 		strcpy (conf_path, conf_dir);
 	}
@@ -1228,7 +1264,8 @@ int main (
 		Settings: the command line overrides cefcollectlog.conf
 	--------------------------------------------*/
 	cef_client_config_dir_get (conf_path);
-	if (config_read (conf_path, chunk_conf, csv_conf, &rotate_sec, tcp_listen) < 0 ||
+	if (config_read (conf_path, chunk_conf, csv_conf, &rotate_sec, tcp_listen,
+			&cl.conn_max) < 0 ||
 		path_expand ((chunk_arg != NULL) ? chunk_arg : chunk_conf, chunk_file) < 0) {
 		goto end;
 	}
@@ -1263,6 +1300,13 @@ int main (
 		goto end;
 	}
 
+	cl.conn = (CefT_CollectLog_Conn*) calloc ((size_t) cl.conn_max, sizeof (*cl.conn));
+	cl.pfd = (struct pollfd*) calloc ((size_t) (2 + cl.conn_max), sizeof (*cl.pfd));
+	cl.polled = (CefT_CollectLog_Conn**) calloc ((size_t) cl.conn_max, sizeof (*cl.polled));
+	if (cl.conn == NULL || cl.pfd == NULL || cl.polled == NULL) {
+		printerr ("no memory\n");
+		goto end;
+	}
 	if (tcp_listen[0] != '\0') {
 		cl.tcp_sock = tcp_listen_open (tcp_listen, tcp_desc, sizeof (tcp_desc));
 		if (cl.tcp_sock < 0) {
@@ -1303,6 +1347,9 @@ end:
 		cef_client_close (cl.fhdl);
 	}
 	cef_collectlog_table_destroy (cl.tbl);
+	free (cl.conn);
+	free (cl.pfd);
+	free (cl.polled);
 
 	return (ret);
 }

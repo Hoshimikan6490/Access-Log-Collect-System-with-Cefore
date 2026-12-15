@@ -45,6 +45,10 @@
 #define CefC_CollectLog_Time_Len		32
 /* A file is closed this long after the window end and the last update of its rows		*/
 #define CefC_CollectLog_Grace_Us		600000000ULL
+/* Limits of the window times of a part, against the clock of this machine			*/
+#define CefC_CollectLog_Skew_Us			300000000ULL	/* Start in the future		*/
+#define CefC_CollectLog_Age_Us			86400000000ULL	/* End in the past			*/
+#define CefC_CollectLog_Window_Us		86400000000ULL	/* Max ACCESS_LOG_WINDOW	*/
 
 /****************************************************************************************
  Structure Declarations
@@ -383,8 +387,45 @@ parse_entry (
 	return (0);
 }
 
-/* The router ID comes from the network.  A control character is replaced with its Unicode
-   control picture, and a first character which starts a formula in a spreadsheet with a
+/* Returns the length of the UTF-8 character at s, or 0 if it is not valid */
+static int
+utf8_len (
+	const unsigned char* s
+) {
+	unsigned char lo = 0x80;
+	unsigned char hi = 0xbf;
+	int len, i;
+
+	if (s[0] < 0x80) {
+		return (1);
+	} else if (s[0] >= 0xc2 && s[0] <= 0xdf) {
+		len = 2;
+	} else if (s[0] >= 0xe0 && s[0] <= 0xef) {
+		len = 3;
+		/* Overlong forms and surrogates */
+		lo = (s[0] == 0xe0) ? 0xa0 : 0x80;
+		hi = (s[0] == 0xed) ? 0x9f : 0xbf;
+	} else if (s[0] >= 0xf0 && s[0] <= 0xf4) {
+		len = 4;
+		lo = (s[0] == 0xf0) ? 0x90 : 0x80;
+		hi = (s[0] == 0xf4) ? 0x8f : 0xbf;
+	} else {
+		return (0);
+	}
+	if (s[1] < lo || s[1] > hi) {
+		return (0);
+	}
+	for (i = 2 ; i < len ; i++) {
+		if ((s[i] & 0xc0) != 0x80) {
+			return (0);
+		}
+	}
+	return (len);
+}
+
+/* The router ID comes from the network.  An ASCII control character is replaced with its
+   Unicode control picture, a C1 control character or a byte which is not UTF-8 with
+   U+FFFD, and a first character which starts a formula in a spreadsheet with a
    look-alike which has no full-width or compatibility mapping back to it.  This is done on
    reception, so that the row is the same one after the CSV file is read back */
 static void
@@ -398,12 +439,18 @@ router_defuse (
 	char out[CefC_CollectLog_Router_Max + 1];
 	size_t n = 0;
 	const char* s;
+	int len;
 
-	for (s = router ; *s != '\0' ; s++) {
+	for (s = router ; *s != '\0' ; s += len) {
 		unsigned char c = (unsigned char) *s;
 		const char* p;
 
-		if (c < 0x20 || c == 0x7f) {
+		len = utf8_len ((const unsigned char*) s);
+		if (len == 0 || (c == 0xc2 && (unsigned char) s[1] <= 0x9f)) {
+			memcpy (&out[n], "\xef\xbf\xbd", 3);
+			n += 3;
+			len = (len == 0) ? 1 : len;
+		} else if (c < 0x20 || c == 0x7f) {
 			/* U+2400 - U+241F, and U+2421 for DEL */
 			out[n++] = (char) 0xe2;
 			out[n++] = (char) 0x90;
@@ -412,7 +459,8 @@ router_defuse (
 			memcpy (&out[n], alikes[p - heads], 3);
 			n += 3;
 		} else {
-			out[n++] = (char) c;
+			memcpy (&out[n], s, (size_t) len);
+			n += (size_t) len;
 		}
 	}
 	out[n] = '\0';
@@ -873,6 +921,8 @@ row_move (
 	while (old->list[i] != r) {
 		i++;
 	}
+	/* The old file is written again without the row */
+	r->period->dirty = 1;
 	/* The rest keeps its order, which is the order of the lines in the file */
 	old->num--;
 	memmove (&old->list[i], &old->list[i + 1], sizeof (old->list[0]) * (old->num - i));
@@ -959,6 +1009,13 @@ cef_collectlog_table_merge_part (
 	if (parse_part (part_text, len, part) < 0) {
 		free (part);
 		return (-1);
+	}
+	/* A capacity report ends in the future, so the future is checked with the start */
+	if (part->window_start > now_us + CefC_CollectLog_Skew_Us ||
+		part->window_end + CefC_CollectLog_Age_Us < now_us ||
+		part->window_end - part->window_start > CefC_CollectLog_Window_Us) {
+		free (part);
+		return (-3);
 	}
 	for (i = 0 ; i < part->entry_num && res == 0; i++) {
 		if (row_merge (tbl, part, &part->entries[i], now_us) < 0) {

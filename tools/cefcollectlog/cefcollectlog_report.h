@@ -46,7 +46,8 @@ cef_collectlog_table_csv_load (
 /*--------------------------------------------------------------------------------------
 	Checks one JSON part and merges it.  Nothing is merged from an invalid part.
 ----------------------------------------------------------------------------------------*/
-int											/* 0: merged, -1: invalid part, -2: no memory */
+/* 0: merged, -1: invalid part, -2: no memory, -3: implausible window time */
+int
 cef_collectlog_table_merge_part (
 	CefT_CollectLog_Table* tbl,
 	const char* part,
