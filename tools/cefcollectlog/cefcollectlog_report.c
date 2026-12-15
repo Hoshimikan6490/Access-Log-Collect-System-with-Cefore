@@ -1454,8 +1454,9 @@ chunk_file_load (
 			goto ignored;
 		}
 		*comma = '\0';
-		/* A trailing '/' would add an empty component, which no Contents Name has */
-		for (i = strlen (uri) ; i > 0 && uri[i - 1] == '/' ; i--) {
+		/* A trailing '/' would add an empty component, which no Contents Name has.
+		   Blanks before the comma are dropped as well */
+		for (i = strlen (uri) ; i > 0 && strchr ("/ \t", uri[i - 1]) != NULL ; i--) {
 			uri[i - 1] = '\0';
 		}
 		/* strtoull would take "-5" as a huge number */

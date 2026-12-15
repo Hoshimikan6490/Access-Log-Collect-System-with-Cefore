@@ -1289,9 +1289,21 @@ int main (
 	--------------------------------------------*/
 	cef_client_config_dir_get (conf_path);
 	if (config_read (conf_path, chunk_conf, csv_conf, &rotate_sec, tcp_listen,
-			&cl.conn_max) < 0 ||
-		path_expand ((chunk_arg != NULL) ? chunk_arg : chunk_conf, chunk_file) < 0) {
+			&cl.conn_max) < 0) {
 		goto end;
+	}
+	{
+		const char* home = getenv ("HOME");
+		const char* chunk_in = (chunk_arg != NULL) ? chunk_arg : chunk_conf;
+
+		/* Without HOME the default file is placed directly under the root directory */
+		if (strcmp (chunk_in, CefC_CollectLog_Chunk_File) == 0 &&
+			(home == NULL || home[0] == '\0')) {
+			chunk_in = "/cefcollectlog_chunks.csv";
+		}
+		if (path_expand (chunk_in, chunk_file) < 0) {
+			goto end;
+		}
 	}
 	if (cl.reg_num == 0 && tcp_listen[0] == '\0') {
 		printerr ("neither a uri nor TCP_LISTEN of " CefC_CollectLog_Conf_File
