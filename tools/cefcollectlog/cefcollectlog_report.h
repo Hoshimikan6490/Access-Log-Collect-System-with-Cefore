@@ -52,7 +52,26 @@ cef_collectlog_table_merge_part (
 	CefT_CollectLog_Table* tbl,
 	const char* part,
 	size_t len,
-	uint64_t now_us
+	uint64_t now_us,
+	uint64_t waiter							/* Bit of who waits for the save, or 0		*/
+);
+
+/*--------------------------------------------------------------------------------------
+	Forgets what an earlier owner of the waiter bit merged
+----------------------------------------------------------------------------------------*/
+void
+cef_collectlog_table_waiter_reset (
+	CefT_CollectLog_Table* tbl,
+	uint64_t waiter
+);
+
+/*--------------------------------------------------------------------------------------
+	Checks after csv_write whether the files of the rows of a waiter were written
+----------------------------------------------------------------------------------------*/
+int											/* 1: all on the disk, or nothing is saved	*/
+cef_collectlog_table_is_saved (
+	const CefT_CollectLog_Table* tbl,
+	uint64_t waiter
 );
 
 /*--------------------------------------------------------------------------------------

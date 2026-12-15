@@ -25,6 +25,7 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
@@ -47,7 +48,7 @@
 #define CefC_CollectLog_Rotate_Max		2592000	/* 30 days								*/
 #define CefC_CollectLog_Rsv_Uri			"ccnx:/_system/access-log/report"
 #define CefC_CollectLog_Uri_Num			64		/* Max number of report Names			*/
-#define CefC_CollectLog_Session_Max		64
+#define CefC_CollectLog_Session_Max		64		/* Each has a bit of a waiter mask		*/
 #define CefC_CollectLog_Pipeline		8		/* Reflexive Interests in flight		*/
 #define CefC_CollectLog_Retry_Max		5		/* Resends of one Reflexive Interest	*/
 #define CefC_CollectLog_Resend_Us		1500000ULL
@@ -59,6 +60,8 @@
 #define CefC_CollectLog_Rnp_TlvLen		(CefC_S_TLF + CefC_RNP_Len)
 #define CefC_CollectLog_Conn_Def		64		/* TCP_MAX_CONNECTIONS					*/
 #define CefC_CollectLog_Conn_Limit		1000	/* Below the usual limit of open files	*/
+/* Open files other than the TCP connections: standard streams, sockets, CSV files	*/
+#define CefC_CollectLog_Fd_Reserve		32
 /* A connection is closed after this time even if data arrives: a router sends one
    report within 10 seconds															*/
 #define CefC_CollectLog_Conn_Life_Us	60000000ULL
@@ -368,7 +371,16 @@ config_read (
 	return (res);
 }
 
-/* Shows and saves what was received.  Returns a negative value if it cannot be saved */
+/* Shows the changed rows and frees the old ones.  Called after the rows are saved */
+static void
+results_show (
+	CefT_CollectLog* cl
+) {
+	cef_collectlog_table_print_changed (cl->tbl, cl->chunk_file);
+	cef_collectlog_table_prune (cl->tbl, now_us ());
+}
+
+/* Saves and shows what was received.  Returns a negative value if it cannot be saved */
 static int
 results_update (
 	CefT_CollectLog* cl
@@ -376,8 +388,7 @@ results_update (
 	int res;
 
 	res = cef_collectlog_table_csv_write (cl->tbl, cl->chunk_file);
-	cef_collectlog_table_print_changed (cl->tbl, cl->chunk_file);
-	cef_collectlog_table_prune (cl->tbl, now_us ());
+	results_show (cl);
 
 	return (res);
 }
@@ -388,7 +399,8 @@ part_accept (
 	CefT_CollectLog* cl,
 	const unsigned char* payload,
 	size_t len,
-	uint64_t now
+	uint64_t now,
+	uint64_t waiter							/* Bit of the session, 0: no one waits		*/
 ) {
 	int res;
 
@@ -397,7 +409,8 @@ part_accept (
 		printwarn ("an invalid part is discarded\n");
 		return (0);
 	}
-	res = cef_collectlog_table_merge_part (cl->tbl, (const char*) payload, len, now);
+	res = cef_collectlog_table_merge_part (cl->tbl, (const char*) payload, len, now,
+		waiter);
 	if (res == -3) {
 		printwarn ("a part with an implausible window time is discarded, "
 			"check the clocks of the router and of this machine\n");
@@ -621,7 +634,7 @@ tcp_conn_read (
 		if (c->len < frame_len) {
 			break;
 		}
-		if (part_accept (cl, &c->buf[CefC_CollectLog_Len_Size], part_len, now) < 0) {
+		if (part_accept (cl, &c->buf[CefC_CollectLog_Len_Size], part_len, now, 0) < 0) {
 			tcp_conn_close (cl, c, "a part could not be stored");
 			return;
 		}
@@ -772,6 +785,8 @@ trigger_interest_process (
 		}
 		return;
 	}
+	/* The slot may have been used by an earlier session */
+	cef_collectlog_table_waiter_reset (cl->tbl, 1ULL << (vacant - cl->session));
 	vacant->used = 1;
 	vacant->reg = reg;
 	vacant->last_rx_us = now;
@@ -832,7 +847,8 @@ reflexive_data_process (
 	if (chunk >= s->part_num || s->got[chunk]) {
 		return;
 	}
-	if (part_accept (cl, pm->payload, pm->payload_len, now) < 0) {
+	if (part_accept (cl, pm->payload, pm->payload_len, now,
+			1ULL << (s - cl->session)) < 0) {
 		/* No Trigger Data: the sender must not take this report as received */
 		session_drop (cl, s, "a part could not be stored");
 		return;
@@ -849,11 +865,15 @@ reflexive_data_process (
 		session_fill (cl, s, now);
 		return;
 	}
-	/* With -f the results are on the disk before the sender is told that they were received */
-	if (results_update (cl) == 0) {
+	/* With -f the rows of this session are on the disk before the sender is told that they
+	   were received.  Another file which cannot be written does not matter here */
+	cef_collectlog_table_csv_write (cl->tbl, cl->chunk_file);
+	if (cef_collectlog_table_is_saved (cl->tbl, 1ULL << (s - cl->session))) {
 		send_trigger_data (cl, s, 0, 0);
 	}
 	session_close (s);
+	/* After the Trigger Data: a terminal which does not take the output must not delay it */
+	results_show (cl);
 }
 
 /* Resends the Reflexive Interests and drops the sessions which stopped */
@@ -1312,6 +1332,17 @@ int main (
 		goto end;
 	}
 	if (tcp_listen[0] != '\0') {
+		struct rlimit lim;
+
+		/* Without a descriptor accept fails again and again, and no file can be saved */
+		if (getrlimit (RLIMIT_NOFILE, &lim) == 0 && lim.rlim_cur != RLIM_INFINITY &&
+			lim.rlim_cur < (rlim_t) (cl.conn_max + CefC_CollectLog_Fd_Reserve)) {
+			printerr ("TCP_MAX_CONNECTIONS=%d needs %d open files, the limit is %llu "
+				"(see ulimit -n)\n", cl.conn_max,
+				cl.conn_max + CefC_CollectLog_Fd_Reserve,
+				(unsigned long long) lim.rlim_cur);
+			goto end;
+		}
 		cl.tcp_sock = tcp_listen_open (tcp_listen, tcp_desc, sizeof (tcp_desc));
 		if (cl.tcp_sock < 0) {
 			goto end;

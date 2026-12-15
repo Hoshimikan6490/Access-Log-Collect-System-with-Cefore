@@ -82,7 +82,7 @@ The address is one of the receiver's own, the one the routers name in `ACCESS_LO
 
 | Item | Value |
 | --- | --- |
-| Concurrent connections | `TCP_MAX_CONNECTIONS` (default 64). A further one is closed at once, and that report is lost. |
+| Concurrent connections | `TCP_MAX_CONNECTIONS` (default 64). A further one is closed at once, and that report is lost. The limit of open files (`ulimit -n`) must be at least this value plus 32, otherwise it is a start-up error. |
 | Closing a connection | When the router closes it, when nothing arrives for 10 seconds, when it has been open for 60 seconds (a router sends a report within 10), or when a length is larger than 4096. The parts already received are kept. |
 | Acknowledgement | None: the router does not learn whether the report was saved. |
 | Access control | None. Restrict it with `TCP_LISTEN` or a firewall. |
@@ -112,10 +112,10 @@ The CSV files of `-f` are the only data the tool writes. The reports themselves 
 - A file is UTF-8 with a BOM, so that Excel reads it as UTF-8.
 - A file is read back from its `name_tlv` column (the Base64 of the Name TLVs), not from the URI: a URI does not always convert back to the same Name.
 - A row which is found in two read files is kept in the newer one, and the older file is written without it the next time the files are saved.
-- After a restart, files whose interval has not passed, or passed less than 10 minutes ago, are read back and continued. So a restart within the interval goes on in the same file. The whole file is rewritten from memory, which is why it has to be read first.
+- After a restart, files whose interval has not passed, or passed less than 10 minutes ago, are read back and continued. So are files with a row whose window has not ended, or ended less than 10 minutes ago (a window may be longer than the interval); files not written for more than a day and 10 minutes are not opened. So a restart within the interval goes on in the same file. The whole file is rewritten from memory, which is why it has to be read first.
 - A file which cannot be read back (for example, edited by hand) is left as it is. A new file never overwrites an existing one: if its name is taken, it is named with the next free minute.
 - The directory is created if it is missing; its parent must exist.
-- A file is replaced as a whole when a session completes or is dropped, when a TCP connection closes, and when the tool stops. It is synchronized (`fsync`) before the Trigger Data is sent, so the data of every session reported as complete to the sender survives a crash of the receiver machine. If a file cannot be written, no Trigger Data is sent.
+- A file is replaced as a whole when a session completes or is dropped, when a TCP connection closes, and when the tool stops. It is synchronized (`fsync`) before the Trigger Data is sent, so the data of every session reported as complete to the sender survives a crash of the receiver machine. If a file which holds a row of the session cannot be written, no Trigger Data is sent; a failure of another file does not stop it. The rows are printed after the Trigger Data is sent.
 - Rows are freed from memory when their file's interval has passed and, for every row of the file, 10 minutes have passed since its window end and its last update. A report arriving after that makes a new row in the current file. A Contents Name is freed with its last row.
 - One directory is used by one running receiver.
 
@@ -159,7 +159,8 @@ Chunk file: one `<URI>,<number of chunks>` per line; lines starting with `#` are
 - With the new option `-m chunk_file`, `cefputfile` appends a line to that file when it has published a file completely. Without the option it writes nothing. To be read by default, give it `~/cefcollectlog_chunks.csv`.
 - Lines can be added by hand, which is needed for contents published by other applications. If the publisher is on another machine, copy the lines to the receiver.
 - A URI matches a Contents Name exactly, compared as Name TLVs. For a Name listed twice, the last line wins.
-- The file is read again when the results are printed or saved.
+- The file is read again when the results are printed or saved. A BOM at its start is skipped.
+- An ignored line is reported with a warning, once per change of the file.
 - A content which is not listed has an empty estimate.
 - A line is ignored if its URI has 2048 characters or more, or a component of 1024 or more.
 

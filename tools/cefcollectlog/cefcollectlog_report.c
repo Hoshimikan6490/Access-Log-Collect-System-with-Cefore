@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <sys/stat.h>
 #include <openssl/evp.h>
 
 #include <cefore/cef_define.h>
@@ -94,6 +95,7 @@ typedef struct _CefT_CollectLog_Period {
 	uint64_t				start_us;
 	CefT_CollectLog_List	rows;
 	int						dirty;				/* Changed after the file was written	*/
+	uint64_t				waiters;			/* Merged rows which are not written yet */
 } CefT_CollectLog_Period;
 
 struct CefT_CollectLog_Table {
@@ -107,6 +109,7 @@ struct CefT_CollectLog_Table {
 	char*					csv_dir;	/* NULL: not saved								*/
 	uint64_t				interval_us;
 	CefT_CollectLog_List	changed;
+	time_t					chunk_mtime;/* Chunk file whose bad lines were reported		*/
 };
 
 /* One element of "contents" of the part which is being parsed */
@@ -956,7 +959,8 @@ row_merge (
 	CefT_CollectLog_Table* tbl,
 	const CefT_CollectLog_Part* part,
 	const CefT_CollectLog_Entry* e,
-	uint64_t now_us
+	uint64_t now_us,
+	uint64_t waiter
 ) {
 	CefT_CollectLog_Name* name;
 	CefT_CollectLog_Row* r;
@@ -999,6 +1003,8 @@ row_merge (
 	if (changed) {
 		r->period->dirty = 1;
 	}
+	/* Also for an unchanged row: an earlier write of its file may have failed */
+	r->period->waiters |= waiter;
 	if (changed && !r->changed) {
 		if (list_add (&tbl->changed, r) < 0) {
 			return (-1);
@@ -1014,7 +1020,8 @@ cef_collectlog_table_merge_part (
 	CefT_CollectLog_Table* tbl,
 	const char* part_text,
 	size_t len,
-	uint64_t now_us
+	uint64_t now_us,
+	uint64_t waiter
 ) {
 	CefT_CollectLog_Part* part;
 	int i;
@@ -1039,13 +1046,40 @@ cef_collectlog_table_merge_part (
 		return (-3);
 	}
 	for (i = 0 ; i < part->entry_num && res == 0; i++) {
-		if (row_merge (tbl, part, &part->entries[i], now_us) < 0) {
+		if (row_merge (tbl, part, &part->entries[i], now_us, waiter) < 0) {
 			res = -2;
 		}
 	}
 	free (part);
 
 	return (res);
+}
+
+void
+cef_collectlog_table_waiter_reset (
+	CefT_CollectLog_Table* tbl,
+	uint64_t waiter
+) {
+	CefT_CollectLog_Period* p;
+
+	for (p = tbl->periods ; p != NULL ; p = p->next) {
+		p->waiters &= ~waiter;
+	}
+}
+
+int
+cef_collectlog_table_is_saved (
+	const CefT_CollectLog_Table* tbl,
+	uint64_t waiter
+) {
+	const CefT_CollectLog_Period* p;
+
+	for (p = tbl->periods ; p != NULL ; p = p->next) {
+		if (p->path != NULL && p->dirty && (p->waiters & waiter)) {
+			return (0);
+		}
+	}
+	return (1);
 }
 
 /****************************************************************************************
@@ -1171,7 +1205,8 @@ csv_read_file (
 	CefT_CollectLog_Table* tbl,
 	FILE* fp,
 	CefT_CollectLog_Period* period,
-	uint64_t now_us
+	uint64_t now_us,
+	uint64_t* last_end						/* Latest window_end of the rows, or NULL	*/
 ) {
 	CefT_CollectLog_Line* l;
 	char* line = NULL;
@@ -1197,6 +1232,9 @@ csv_read_file (
 		if (csv_read_line (line, l) < 0) {
 			res = -1;
 			break;
+		}
+		if (last_end != NULL && l->window_end > *last_end) {
+			*last_end = l->window_end;
 		}
 		if (period == NULL) {
 			continue;
@@ -1283,23 +1321,32 @@ cef_collectlog_table_csv_load (
 		uint64_t start_us = csv_name_time (list[i]->d_name);
 		CefT_CollectLog_Period* p;
 		char path[PATH_MAX];
+		struct stat st;
+		uint64_t last_end = 0;
+		int current;
 		FILE* fp;
 		int r;
 
-		/* Files whose rows may still be updated, or which new rows still go to */
 		if (res < 0 || start_us == 0 ||
-			now_us >= start_us + tbl->interval_us + CefC_CollectLog_Grace_Us ||
 			snprintf (path, sizeof (path), "%s/%s", tbl->csv_dir, list[i]->d_name)
 				>= (int) sizeof (path)) {
 			continue;
 		}
+		/* Files which new rows still go to, or whose rows may still be updated.  A window
+		   ends at most one window length after its row was written, so an older file is
+		   not opened */
+		current = (now_us < start_us + tbl->interval_us + CefC_CollectLog_Grace_Us);
+		if (!current && (stat (path, &st) != 0 || now_us >= (uint64_t) st.st_mtime *
+				1000000ULL + CefC_CollectLog_Window_Us + CefC_CollectLog_Grace_Us)) {
+			continue;
+		}
 		fp = fopen (path, "r");
-		r = (fp == NULL) ? -1 : csv_read_file (tbl, fp, NULL, now_us);
+		r = (fp == NULL) ? -1 : csv_read_file (tbl, fp, NULL, now_us, &last_end);
 		if (r == -1) {
 			/* It is left as it is: rewriting it would lose what cannot be read */
 			fprintf (stderr, "[cefcollectlog] WARNING: cannot read %s, it is not continued\n",
 				path);
-		} else if (r == 0) {
+		} else if (r == 0 && (current || now_us < last_end + CefC_CollectLog_Grace_Us)) {
 			p = (CefT_CollectLog_Period*) calloc (1, sizeof (*p));
 			if (p == NULL || (p->path = strdup (path)) == NULL) {
 				free (p);
@@ -1309,7 +1356,7 @@ cef_collectlog_table_csv_load (
 				p->next = tbl->periods;
 				tbl->periods = p;
 				rewind (fp);
-				r = csv_read_file (tbl, fp, p, now_us);
+				r = csv_read_file (tbl, fp, p, now_us, NULL);
 			}
 		}
 		if (fp != NULL) {
@@ -1359,6 +1406,9 @@ chunk_file_load (
 	FILE* fp;
 	char line[CefC_CollectLog_Uri_Max + 64];
 	unsigned char* name;
+	struct stat st;
+	unsigned long line_num = 0;
+	int warn;
 	size_t i;
 
 	for (i = 0 ; i < tbl->name_bucket_num ; i++) {
@@ -1376,44 +1426,61 @@ chunk_file_load (
 		}
 		return;
 	}
+	/* Read at every output: the bad lines are reported once per change of the file */
+	warn = (fstat (fileno (fp), &st) == 0 && st.st_mtime != tbl->chunk_mtime);
+	if (warn) {
+		tbl->chunk_mtime = st.st_mtime;
+	}
 	name = (unsigned char*) malloc (CefC_Max_Length);
 	while (name != NULL && fgets (line, sizeof (line), fp) != NULL) {
 		CefT_CollectLog_Name* n;
 		char* comma;
 		char* endp;
 		unsigned long long chunks;
+		char* uri = line;
 		int len;
 
+		line_num++;
 		line[strcspn (line, "\r\n")] = '\0';
-		if (line[0] == '\0' || line[0] == '#') {
+		/* An editor may add a BOM */
+		if (line_num == 1 && strncmp (uri, "\xef\xbb\xbf", 3) == 0) {
+			uri += 3;
+		}
+		if (uri[0] == '\0' || uri[0] == '#') {
 			continue;
 		}
-		comma = strrchr (line, ',');
+		comma = strrchr (uri, ',');
 		if (comma == NULL) {
-			continue;
+			goto ignored;
 		}
 		*comma = '\0';
 		/* A trailing '/' would add an empty component, which no Contents Name has */
-		for (i = strlen (line) ; i > 0 && line[i - 1] == '/' ; i--) {
-			line[i - 1] = '\0';
+		for (i = strlen (uri) ; i > 0 && uri[i - 1] == '/' ; i--) {
+			uri[i - 1] = '\0';
 		}
 		/* strtoull would take "-5" as a huge number */
 		if (comma[1] < '0' || comma[1] > '9') {
-			continue;
+			goto ignored;
 		}
 		errno = 0;
 		chunks = strtoull (comma + 1, &endp, 10);
 		if (*endp != '\0' || errno == ERANGE || chunks == 0 ||
-			!cef_collectlog_uri_fits (line)) {
-			continue;
+			!cef_collectlog_uri_fits (uri)) {
+			goto ignored;
 		}
-		len = cef_frame_conversion_uri_to_name (line, name);
+		len = cef_frame_conversion_uri_to_name (uri, name);
 		if (len <= 0 || len > CefC_NAME_MAXLEN) {
-			continue;
+			goto ignored;
 		}
 		n = name_find (tbl, name, (uint16_t) len, hash_add (2166136261u, name, (size_t) len));
 		if (n != NULL) {
 			n->chunks = chunks;		/* The last line wins */
+		}
+		continue;
+ignored:
+		if (warn) {
+			fprintf (stderr, "[cefcollectlog] WARNING: line %lu of %s is ignored\n",
+				line_num, path);
 		}
 	}
 	free (name);
@@ -1595,6 +1662,7 @@ cef_collectlog_table_csv_write (
 			res = -1;		/* It stays dirty and is written again next time */
 		} else {
 			p->dirty = 0;
+			p->waiters = 0;
 		}
 	}
 
