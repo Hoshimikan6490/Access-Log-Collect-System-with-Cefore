@@ -10,7 +10,7 @@ CONFIGURE_OPTS=(--enable-cache --enable-debug)
 for arg in "$@"; do
     case "${arg}" in
         --enable-csmgr) CONFIGURE_OPTS+=("${arg}") ;;
-        *) echo "Usage: $0 [--enable-csmgr]" >&2; exit 1 ;;
+        *) echo "使い方: $0 [--enable-csmgr]" >&2; exit 1 ;;
     esac
 done
 
