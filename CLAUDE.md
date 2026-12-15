@@ -12,6 +12,7 @@ A fork of NICT's [Cefore](https://github.com/cefore/cefore) 0.12.x (CCNx-1.0 ICN
 - You may read and edit text files in this workspace via the shell without asking. Ask before any other shell use (running applications, etc.).
 - Never delete files; ask the user.
 - Code and documents in English; talk to the user in Japanese.
+  - Exception: `build.sh` and `cleanup.sh` print their messages in Japanese (comments stay in English).
 - Keep changes in scope: do not add fields, params or APIs unrelated to the task. Do not keep unused code.
 - Explain clearly what you changed.
 
