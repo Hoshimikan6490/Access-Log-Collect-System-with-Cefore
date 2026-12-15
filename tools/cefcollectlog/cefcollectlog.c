@@ -1,8 +1,8 @@
 /*
  * cefcollectlog.c
  *
- * Receives the access log reports of the routers by Reflexive Forwarding, shows the
- * merged results, and saves them as CSV.
+ * Receives the access log reports of the routers by Reflexive Forwarding and TCP,
+ * shows the merged results, and saves them as CSV.
  * See "doc/Access Log Receiver Design.md" and "doc/Access Log Transfer Design.md" 6.4.
  */
 
@@ -17,9 +17,15 @@
 #include <signal.h>
 #include <limits.h>
 #include <unistd.h>
+#include <ctype.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <netdb.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <netinet/in.h>
 #include <arpa/inet.h>
 
 #include <cefore/cef_define.h>
@@ -51,6 +57,9 @@
 #define CefC_CollectLog_Poll_Ms			100
 #define CefC_CollectLog_RxBuf_Size		(CefC_Max_Msg_Size * 16)
 #define CefC_CollectLog_Rnp_TlvLen		(CefC_S_TLF + CefC_RNP_Len)
+#define CefC_CollectLog_Conn_Max		64		/* Concurrent TCP connections			*/
+#define CefC_CollectLog_Len_Size		4		/* Length field before a part on TCP	*/
+#define CefC_CollectLog_Port_Min		1024	/* Lower ports need root				*/
 
 #define printlog(...)			fprintf (stderr, "[cefcollectlog] " __VA_ARGS__)
 #define printerr(...)			fprintf (stderr, "[cefcollectlog] ERROR: " __VA_ARGS__)
@@ -86,13 +95,32 @@ typedef struct {
 	uint64_t		last_rx_us;
 } CefT_CollectLog_Session;
 
+/* A TCP connection of a router */
+typedef struct {
+	int				used;
+	int				sock;
+	uint32_t		part_num;				/* Parts which were received				*/
+	uint64_t		last_rx_us;
+	size_t			len;					/* Bytes in buf								*/
+	unsigned char	buf[CefC_CollectLog_Len_Size + CefC_CollectLog_Part_Max];
+} CefT_CollectLog_Conn;
+
 typedef struct {
 	CefT_CollectLog_Table*	tbl;
 	const char*		chunk_file;
 	CefT_CollectLog_RegName	reg[CefC_CollectLog_Uri_Num];
-	int				reg_num;
+	int				reg_num;				/* 0: nothing is received by ICN			*/
+	CefT_Client_Handle		fhdl;			/* 0: not connected to cefnetd				*/
+	int				tcp_sock;				/* Listening socket, -1: TCP is off			*/
+	CefT_CollectLog_Conn	conn[CefC_CollectLog_Conn_Max];
+	uint64_t		conn_warn_us;
 #ifdef REFLEXIVE_FORWARDING
-	CefT_Client_Handle		fhdl;
+	/* Frames from cefnetd */
+	CefT_CcnMsg_OptHdr*	poh_rx;
+	CefT_CcnMsg_MsgBdy*	pm_rx;
+	unsigned char*	rxbuf;
+	unsigned char*	frame;
+	size_t			rxlen;
 	CefT_CollectLog_Session	session[CefC_CollectLog_Session_Max];
 	uint64_t		limit_warn_us;
 	/* Messages to send: only the changing fields are set each time */
@@ -118,10 +146,12 @@ print_usage (
 	FILE* ofp
 ) {
 	fprintf (ofp, "\nUsage: cefcollectlog\n\n");
-	fprintf (ofp, "  cefcollectlog uri... [-f [result_dir]] [-m chunk_file] "
+	fprintf (ofp, "  cefcollectlog [uri...] [-f [result_dir]] [-m chunk_file] "
 				  "[-d config_file_dir] [-p port_num]\n\n");
 	fprintf (ofp, "  uri                  Producer namespace, or report Name containing "
-				  "/_system/access-log/report.\n");
+				  "/_system/access-log/report.\n"
+				  "                       Received by ICN. Can be omitted when TCP_LISTEN of\n"
+				  "                       " CefC_CollectLog_Conf_File " is set.\n");
 	fprintf (ofp, "  -f [result_dir]      Saves the results as CSV files named by date and time\n"
 				  "                       (default: CSV_DIR of " CefC_CollectLog_Conf_File ", "
 				  CefC_CollectLog_Csv_Dir ")\n");
@@ -243,7 +273,8 @@ config_read (
 	const char* dir,
 	char* chunk_file,					/* [PATH_MAX]								*/
 	char* csv_dir,						/* [PATH_MAX]								*/
-	uint32_t* rotate_sec
+	uint32_t* rotate_sec,
+	char* tcp_listen					/* [PATH_MAX], empty: TCP is off			*/
 ) {
 	char path[PATH_MAX];
 	char line[PATH_MAX + 64];
@@ -297,6 +328,13 @@ config_read (
 			} else {
 				*rotate_sec = (uint32_t) sec;
 			}
+		} else if (strcmp (key, "TCP_LISTEN") == 0) {
+			if (tcp_listen[0] != '\0') {
+				printerr ("TCP_LISTEN of %s can be specified only once\n", path);
+				res = -1;
+			} else {
+				strcpy (tcp_listen, val);
+			}
 		} else {
 			printwarn ("unknown parameter %s of %s is ignored\n", key, path);
 		}
@@ -304,18 +342,6 @@ config_read (
 	fclose (fp);
 
 	return (res);
-}
-
-#ifdef REFLEXIVE_FORWARDING
-/*--------------------------------------------------------------------------------------
-	Sessions
-----------------------------------------------------------------------------------------*/
-static void
-session_close (
-	CefT_CollectLog_Session* s
-) {
-	free (s->got);
-	memset (s, 0, sizeof (CefT_CollectLog_Session));
 }
 
 /* Shows and saves what was received.  Returns a negative value if it cannot be saved */
@@ -330,6 +356,261 @@ results_update (
 	cef_collectlog_table_prune (cl->tbl, now_us ());
 
 	return (res);
+}
+
+/* Merges one part.  Returns a negative value if it cannot be kept */
+static int
+part_accept (
+	CefT_CollectLog* cl,
+	const unsigned char* payload,
+	size_t len,
+	uint64_t now
+) {
+	int res;
+
+	if (len > CefC_CollectLog_Part_Max ||
+		memchr (payload, '\n', len) != NULL || memchr (payload, '\r', len) != NULL) {
+		printwarn ("an invalid part is discarded\n");
+		return (0);
+	}
+	res = cef_collectlog_table_merge_part (cl->tbl, (const char*) payload, len, now);
+	if (res == -1) {
+		printwarn ("an invalid part is discarded\n");
+		return (0);
+	}
+	if (res < 0) {
+		printerr ("no memory to merge a part\n");
+		return (-1);
+	}
+
+	return (0);
+}
+
+/*--------------------------------------------------------------------------------------
+	TCP: parts which are prefixed with their length, until the router closes
+----------------------------------------------------------------------------------------*/
+/* Returns a listening socket, or -1 with errno set */
+static int
+tcp_bind (
+	const char* host,
+	const char* port
+) {
+	struct addrinfo hints;
+	struct addrinfo* ai = NULL;
+	int sock;
+	int err;
+	int on = 1;
+	int off = 0;
+
+	memset (&hints, 0, sizeof (hints));
+	hints.ai_flags = AI_NUMERICHOST | AI_PASSIVE;
+	hints.ai_family = AF_UNSPEC;
+	hints.ai_socktype = SOCK_STREAM;
+	if (getaddrinfo (host, port, &hints, &ai) != 0 || ai == NULL) {
+		errno = EINVAL;
+		return (-1);
+	}
+	sock = socket (ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+	err = errno;
+	if (sock >= 0) {
+		setsockopt (sock, SOL_SOCKET, SO_REUSEADDR, &on, sizeof (on));
+		/* "::" also accepts IPv4 */
+		if (ai->ai_family == AF_INET6) {
+			setsockopt (sock, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof (off));
+		}
+		if (bind (sock, ai->ai_addr, ai->ai_addrlen) != 0 ||
+			listen (sock, CefC_CollectLog_Conn_Max) != 0 ||
+			fcntl (sock, F_SETFL, O_NONBLOCK) != 0) {
+			err = errno;
+			close (sock);
+			sock = -1;
+		}
+	}
+	freeaddrinfo (ai);
+	errno = err;
+
+	return (sock);
+}
+
+/* Opens TCP_LISTEN: <port>, <IPv4 address>:<port> or [<IPv6 address>]:<port> */
+static int
+tcp_listen_open (
+	const char* value,
+	char* desc,							/* What is listened on, for the message		*/
+	size_t desc_size
+) {
+	char host[128] = {0};
+	const char* hp = value;
+	const char* pp;
+	const char* sep;
+	size_t hlen = 0;
+	char* endp;
+	long port;
+	int sock;
+
+	if (value[0] == '[') {
+		sep = strchr (value, ']');
+		if (sep == NULL || sep[1] != ':') {
+			goto invalid;
+		}
+		hp = value + 1;
+		hlen = (size_t) (sep - hp);
+		pp = sep + 2;
+		if (hlen == 0) {
+			goto invalid;
+		}
+	} else if ((sep = strrchr (value, ':')) != NULL) {
+		hlen = (size_t) (sep - value);
+		pp = sep + 1;
+		/* An IPv6 address needs the brackets */
+		if (hlen == 0 || memchr (value, ':', hlen) != NULL) {
+			goto invalid;
+		}
+	} else {
+		pp = value;
+	}
+	if (hlen >= sizeof (host) || !isdigit ((unsigned char) pp[0])) {
+		goto invalid;
+	}
+	port = strtol (pp, &endp, 10);
+	if (*endp != '\0' || port < CefC_CollectLog_Port_Min || port > 65535) {
+		goto invalid;
+	}
+
+	if (hlen > 0) {
+		memcpy (host, hp, hlen);
+		sock = tcp_bind (host, pp);
+		snprintf (desc, desc_size, "%s", value);
+	} else {
+		/* All interfaces, IPv4 only on a machine without IPv6 */
+		sock = tcp_bind ("::", pp);
+		if (sock < 0 && (errno == EAFNOSUPPORT || errno == EADDRNOTAVAIL)) {
+			sock = tcp_bind ("0.0.0.0", pp);
+		}
+		snprintf (desc, desc_size, "port %ld (all interfaces)", port);
+	}
+	if (sock < 0) {
+		printerr ("cannot listen on TCP_LISTEN=%s (%s)\n", value, strerror (errno));
+	}
+
+	return (sock);
+
+invalid:
+	printerr ("TCP_LISTEN must be <port>, <IPv4 address>:<port> or [<IPv6 address>]:<port> "
+		"with a port from %d to 65535 (%s)\n", CefC_CollectLog_Port_Min, value);
+	return (-1);
+}
+
+/* Closes a connection.  The parts which were received are kept and saved */
+static void
+tcp_conn_close (
+	CefT_CollectLog* cl,
+	CefT_CollectLog_Conn* c,
+	const char* reason					/* NULL: the router closed it normally		*/
+) {
+	if (reason != NULL) {
+		printwarn ("a TCP connection is closed (%s), %u parts were received\n",
+			reason, c->part_num);
+	}
+	close (c->sock);
+	c->used = 0;
+	if (c->part_num > 0) {
+		results_update (cl);
+	}
+}
+
+static void
+tcp_accept (
+	CefT_CollectLog* cl,
+	uint64_t now
+) {
+	CefT_CollectLog_Conn* c = NULL;
+	int sock;
+	int i;
+
+	sock = accept (cl->tcp_sock, NULL, NULL);
+	if (sock < 0) {
+		return;
+	}
+	for (i = 0 ; i < CefC_CollectLog_Conn_Max && c == NULL ; i++) {
+		if (!cl->conn[i].used) {
+			c = &cl->conn[i];
+		}
+	}
+	if (c == NULL || fcntl (sock, F_SETFL, O_NONBLOCK) != 0) {
+		if (now - cl->conn_warn_us >= CefC_CollectLog_Warn_Us) {
+			printwarn ("a TCP connection is refused (at most %d at once)\n",
+				CefC_CollectLog_Conn_Max);
+			cl->conn_warn_us = now;
+		}
+		close (sock);
+		return;
+	}
+	c->used = 1;
+	c->sock = sock;
+	c->part_num = 0;
+	c->len = 0;
+	c->last_rx_us = now;
+}
+
+static void
+tcp_conn_read (
+	CefT_CollectLog* cl,
+	CefT_CollectLog_Conn* c,
+	uint64_t now
+) {
+	ssize_t n;
+
+	/* buf holds one whole frame, so there is always room here */
+	n = recv (c->sock, &c->buf[c->len], sizeof (c->buf) - c->len, 0);
+	if (n == 0) {
+		tcp_conn_close (cl, c, (c->len > 0) ? "it ended within a part" : NULL);
+		return;
+	}
+	if (n < 0) {
+		if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+			tcp_conn_close (cl, c, strerror (errno));
+		}
+		return;
+	}
+	c->len += (size_t) n;
+	c->last_rx_us = now;
+
+	while (c->len >= CefC_CollectLog_Len_Size) {
+		uint32_t nlen;
+		size_t part_len;
+		size_t frame_len;
+
+		memcpy (&nlen, c->buf, CefC_CollectLog_Len_Size);
+		part_len = ntohl (nlen);
+		if (part_len > CefC_CollectLog_Part_Max) {
+			tcp_conn_close (cl, c, "a part is too long");
+			return;
+		}
+		frame_len = CefC_CollectLog_Len_Size + part_len;
+		if (c->len < frame_len) {
+			break;
+		}
+		if (part_accept (cl, &c->buf[CefC_CollectLog_Len_Size], part_len, now) < 0) {
+			tcp_conn_close (cl, c, "a part could not be stored");
+			return;
+		}
+		c->part_num++;
+		c->len -= frame_len;
+		memmove (c->buf, &c->buf[frame_len], c->len);
+	}
+}
+
+#ifdef REFLEXIVE_FORWARDING
+/*--------------------------------------------------------------------------------------
+	Sessions
+----------------------------------------------------------------------------------------*/
+static void
+session_close (
+	CefT_CollectLog_Session* s
+) {
+	free (s->got);
+	memset (s, 0, sizeof (CefT_CollectLog_Session));
 }
 
 /* Drops an incomplete session.  The parts which were received are kept */
@@ -468,34 +749,6 @@ trigger_interest_process (
 	session_fill (cl, vacant, now);
 }
 
-/* Merges one part.  Returns a negative value if it cannot be kept */
-static int
-part_accept (
-	CefT_CollectLog* cl,
-	const unsigned char* payload,
-	size_t len,
-	uint64_t now
-) {
-	int res;
-
-	if (len > CefC_CollectLog_Part_Max ||
-		memchr (payload, '\n', len) != NULL || memchr (payload, '\r', len) != NULL) {
-		printwarn ("an invalid part is discarded\n");
-		return (0);
-	}
-	res = cef_collectlog_table_merge_part (cl->tbl, (const char*) payload, len, now);
-	if (res == -1) {
-		printwarn ("an invalid part is discarded\n");
-		return (0);
-	}
-	if (res < 0) {
-		printerr ("no memory to merge a part\n");
-		return (-1);
-	}
-
-	return (0);
-}
-
 static void
 reflexive_data_process (
 	CefT_CollectLog* cl,
@@ -627,123 +880,221 @@ messages_init (
 }
 
 /*--------------------------------------------------------------------------------------
-	Main loop of receiving
+	Reception by ICN
 ----------------------------------------------------------------------------------------*/
 static int
-receive_loop (
+icn_start (
 	CefT_CollectLog* cl
 ) {
-	CefT_CcnMsg_OptHdr* poh;
-	CefT_CcnMsg_MsgBdy* pm;
-	unsigned char* rxbuf;
-	unsigned char* frame;
-	size_t rxlen = 0;
-	int res = -1;
 	int i;
 
-	poh = (CefT_CcnMsg_OptHdr*) malloc (sizeof (CefT_CcnMsg_OptHdr));
-	pm = (CefT_CcnMsg_MsgBdy*) malloc (sizeof (CefT_CcnMsg_MsgBdy));
-	rxbuf = (unsigned char*) malloc (CefC_CollectLog_RxBuf_Size);
-	frame = (unsigned char*) malloc (CefC_Max_Msg_Size);
+	cl->poh_rx = (CefT_CcnMsg_OptHdr*) malloc (sizeof (CefT_CcnMsg_OptHdr));
+	cl->pm_rx = (CefT_CcnMsg_MsgBdy*) malloc (sizeof (CefT_CcnMsg_MsgBdy));
+	cl->rxbuf = (unsigned char*) malloc (CefC_CollectLog_RxBuf_Size);
+	cl->frame = (unsigned char*) malloc (CefC_Max_Msg_Size);
 	cl->poh_ri = (CefT_CcnMsg_OptHdr*) calloc (1, sizeof (CefT_CcnMsg_OptHdr));
 	cl->pm_ri = (CefT_CcnMsg_MsgBdy*) calloc (1, sizeof (CefT_CcnMsg_MsgBdy));
 	cl->poh_td = (CefT_CcnMsg_OptHdr*) calloc (1, sizeof (CefT_CcnMsg_OptHdr));
 	cl->pm_td = (CefT_CcnMsg_MsgBdy*) calloc (1, sizeof (CefT_CcnMsg_MsgBdy));
-	if (!poh || !pm || !rxbuf || !frame || !cl->poh_ri || !cl->pm_ri || !cl->poh_td || !cl->pm_td) {
+	if (!cl->poh_rx || !cl->pm_rx || !cl->rxbuf || !cl->frame ||
+		!cl->poh_ri || !cl->pm_ri || !cl->poh_td || !cl->pm_td) {
 		printerr ("no memory\n");
-		goto end;
+		return (-1);
 	}
 	messages_init (cl);
 
 	for (i = 0 ; i < cl->reg_num ; i++) {
 		cef_client_name_reg (cl->fhdl, CefC_T_OPT_APP_REG, cl->reg[i].name, cl->reg[i].name_len);
 	}
-	printlog ("Waiting for reports\n");
 
-	while (app_running_f) {
-		uint64_t now;
-		size_t pos = 0;
-		int n;
+	return (0);
+}
 
-		errno = 0;
-		n = cef_client_read_core (cl->fhdl, &rxbuf[rxlen],
-				(int) (CefC_CollectLog_RxBuf_Size - rxlen), CefC_CollectLog_Poll_Ms);
-		if (n < 0 && n != -EAGAIN && n != -EINTR && errno != EAGAIN && errno != EINTR) {
-			printerr ("the connection to cefnetd was closed\n");
-			goto end;
-		}
-		if (n > 0) {
-			rxlen += (size_t) n;
-		}
-		now = now_us ();
+/* Reads from cefnetd without waiting.  Returns a negative value if it is disconnected */
+static int
+icn_receive (
+	CefT_CollectLog* cl
+) {
+	CefT_CcnMsg_OptHdr* poh = cl->poh_rx;
+	CefT_CcnMsg_MsgBdy* pm = cl->pm_rx;
+	uint64_t now;
+	size_t pos = 0;
+	int n;
 
-		/* Processes the frames in the buffer */
-		while (rxlen - pos >= sizeof (struct fixed_hdr)) {
-			struct fixed_hdr* fh = (struct fixed_hdr*) &rxbuf[pos];
-			size_t pkt_len;
-			int hdr_len;
-			int type;
-
-			if (fh->ccn_ver != CefC_Version || fh->type > CefC_PT_MAX) {
-				pos++;
-				continue;
-			}
-			pkt_len = ntohs (fh->pkt_len);
-			if (pkt_len < sizeof (struct fixed_hdr) || pkt_len > CefC_Max_Msg_Size) {
-				pos++;
-				continue;
-			}
-			if (pkt_len > rxlen - pos) {
-				break;
-			}
-			hdr_len = fh->hdr_len;
-			type = fh->type;
-			memcpy (frame, &rxbuf[pos], pkt_len);
-			pos += pkt_len;
-
-			if (hdr_len > (int) pkt_len) {
-				continue;
-			}
-			memset (poh, 0, sizeof (CefT_CcnMsg_OptHdr));
-			memset (pm, 0, sizeof (CefT_CcnMsg_MsgBdy));
-			if (cef_frame_message_parse (frame, (uint16_t) (pkt_len - hdr_len),
-					(uint16_t) hdr_len, poh, pm, type) < 0) {
-				continue;
-			}
-			if (type == CefC_PT_INTEREST && pm->rnp_pos > 0) {
-				trigger_interest_process (cl, pm, now);
-			} else if (type == CefC_PT_OBJECT && pm->rnp_pos == 0) {
-				reflexive_data_process (cl, pm, now);
-			}
-		}
-		rxlen -= pos;
-		memmove (rxbuf, rxbuf + pos, rxlen);
-
-		sessions_tick (cl, now);
+	errno = 0;
+	n = cef_client_read_core (cl->fhdl, &cl->rxbuf[cl->rxlen],
+			(int) (CefC_CollectLog_RxBuf_Size - cl->rxlen), 0);
+	if (n < 0 && n != -EAGAIN && n != -EINTR && errno != EAGAIN && errno != EINTR) {
+		printerr ("the connection to cefnetd was closed\n");
+		return (-1);
 	}
-	res = 0;
-
-	for (i = 0 ; i < cl->reg_num ; i++) {
-		cef_client_name_reg (cl->fhdl, CefC_T_OPT_APP_DEREG, cl->reg[i].name, cl->reg[i].name_len);
+	if (n > 0) {
+		cl->rxlen += (size_t) n;
 	}
-	usleep (100000);
+	now = now_us ();
 
-end:
+	/* Processes the frames in the buffer */
+	while (cl->rxlen - pos >= sizeof (struct fixed_hdr)) {
+		struct fixed_hdr* fh = (struct fixed_hdr*) &cl->rxbuf[pos];
+		size_t pkt_len;
+		int hdr_len;
+		int type;
+
+		if (fh->ccn_ver != CefC_Version || fh->type > CefC_PT_MAX) {
+			pos++;
+			continue;
+		}
+		pkt_len = ntohs (fh->pkt_len);
+		if (pkt_len < sizeof (struct fixed_hdr) || pkt_len > CefC_Max_Msg_Size) {
+			pos++;
+			continue;
+		}
+		if (pkt_len > cl->rxlen - pos) {
+			break;
+		}
+		hdr_len = fh->hdr_len;
+		type = fh->type;
+		memcpy (cl->frame, &cl->rxbuf[pos], pkt_len);
+		pos += pkt_len;
+
+		if (hdr_len > (int) pkt_len) {
+			continue;
+		}
+		memset (poh, 0, sizeof (CefT_CcnMsg_OptHdr));
+		memset (pm, 0, sizeof (CefT_CcnMsg_MsgBdy));
+		if (cef_frame_message_parse (cl->frame, (uint16_t) (pkt_len - hdr_len),
+				(uint16_t) hdr_len, poh, pm, type) < 0) {
+			continue;
+		}
+		if (type == CefC_PT_INTEREST && pm->rnp_pos > 0) {
+			trigger_interest_process (cl, pm, now);
+		} else if (type == CefC_PT_OBJECT && pm->rnp_pos == 0) {
+			reflexive_data_process (cl, pm, now);
+		}
+	}
+	cl->rxlen -= pos;
+	memmove (cl->rxbuf, cl->rxbuf + pos, cl->rxlen);
+
+	sessions_tick (cl, now);
+
+	return (0);
+}
+
+static void
+icn_end (
+	CefT_CollectLog* cl
+) {
+	int i;
+
 	for (i = 0 ; i < CefC_CollectLog_Session_Max ; i++) {
 		session_close (&cl->session[i]);
 	}
-	free (poh);
-	free (pm);
-	free (rxbuf);
-	free (frame);
+	free (cl->poh_rx);
+	free (cl->pm_rx);
+	free (cl->rxbuf);
+	free (cl->frame);
 	free (cl->poh_ri);
 	free (cl->pm_ri);
 	free (cl->poh_td);
 	free (cl->pm_td);
+}
+#endif // REFLEXIVE_FORWARDING
+
+/*--------------------------------------------------------------------------------------
+	Main loop of receiving, by ICN and/or TCP
+----------------------------------------------------------------------------------------*/
+static int
+receive_loop (
+	CefT_CollectLog* cl
+) {
+	int res = -1;
+	int i;
+
+#ifdef REFLEXIVE_FORWARDING
+	if (cl->reg_num > 0 && icn_start (cl) < 0) {
+		goto end;
+	}
+#endif // REFLEXIVE_FORWARDING
+
+	while (app_running_f) {
+		/* cefnetd, the listening socket and the TCP connections */
+		struct pollfd pfd[2 + CefC_CollectLog_Conn_Max];
+		CefT_CollectLog_Conn* polled[CefC_CollectLog_Conn_Max];
+		int nfds = 0;
+		int listen_idx = -1;
+		int conn_idx;
+		int conn_num = 0;
+		uint64_t now;
+
+		memset (pfd, 0, sizeof (pfd));
+		if (cl->reg_num > 0) {
+			pfd[nfds].fd = ((CefT_Connect*) cl->fhdl)->sock;
+			pfd[nfds++].events = POLLIN;
+		}
+		if (cl->tcp_sock >= 0) {
+			listen_idx = nfds;
+			pfd[nfds].fd = cl->tcp_sock;
+			pfd[nfds++].events = POLLIN;
+		}
+		conn_idx = nfds;
+		for (i = 0 ; i < CefC_CollectLog_Conn_Max ; i++) {
+			if (cl->conn[i].used) {
+				polled[conn_num++] = &cl->conn[i];
+				pfd[nfds].fd = cl->conn[i].sock;
+				pfd[nfds++].events = POLLIN;
+			}
+		}
+		if (poll (pfd, (nfds_t) nfds, CefC_CollectLog_Poll_Ms) < 0 && errno != EINTR) {
+			printerr ("poll failed (%s)\n", strerror (errno));
+			goto end;
+		}
+
+#ifdef REFLEXIVE_FORWARDING
+		if (cl->reg_num > 0 && icn_receive (cl) < 0) {
+			goto end;
+		}
+#endif // REFLEXIVE_FORWARDING
+
+		now = now_us ();
+		for (i = 0 ; i < conn_num ; i++) {
+			CefT_CollectLog_Conn* c = polled[i];
+
+			if (pfd[conn_idx + i].revents != 0) {
+				tcp_conn_read (cl, c, now);
+			} else if (now > c->last_rx_us && now - c->last_rx_us >= CefC_CollectLog_Idle_Us) {
+				tcp_conn_close (cl, c, "nothing was received");
+			}
+		}
+		if (listen_idx >= 0 && pfd[listen_idx].revents != 0) {
+			tcp_accept (cl, now);
+		}
+	}
+	res = 0;
+
+#ifdef REFLEXIVE_FORWARDING
+	if (cl->reg_num > 0) {
+		for (i = 0 ; i < cl->reg_num ; i++) {
+			cef_client_name_reg (cl->fhdl, CefC_T_OPT_APP_DEREG,
+				cl->reg[i].name, cl->reg[i].name_len);
+		}
+		usleep (100000);
+	}
+#endif // REFLEXIVE_FORWARDING
+
+end:
+	/* The parts of the open connections are saved by the caller */
+	for (i = 0 ; i < CefC_CollectLog_Conn_Max ; i++) {
+		if (cl->conn[i].used) {
+			close (cl->conn[i].sock);
+			cl->conn[i].used = 0;
+		}
+	}
+#ifdef REFLEXIVE_FORWARDING
+	icn_end (cl);
+#endif // REFLEXIVE_FORWARDING
 
 	return (res);
 }
-#endif // REFLEXIVE_FORWARDING
 
 /****************************************************************************************
  ****************************************************************************************/
@@ -761,6 +1112,8 @@ int main (
 	char chunk_file[PATH_MAX];
 	char csv_dir[PATH_MAX];
 	char conf_path[PATH_MAX] = {0};
+	char tcp_listen[PATH_MAX] = {0};
+	char tcp_desc[256] = {0};
 	uint32_t rotate_sec = CefC_CollectLog_Rotate_Def;
 	int port_num = CefC_Unset_Port;
 	int uri_num = 0;
@@ -816,11 +1169,7 @@ int main (
 		}
 		*val = argv[++i];
 	}
-	if (uri_num == 0) {
-		printerr ("uri is not specified.\n");
-		print_usage (stderr);
-		return (1);
-	}
+	cl.tcp_sock = -1;
 	if (conf_dir != NULL) {
 		strcpy (conf_path, conf_dir);
 	}
@@ -848,18 +1197,22 @@ int main (
 	}
 
 #ifndef REFLEXIVE_FORWARDING
-	(void) port_num;
-	printerr ("Reflexive Forwarding is disabled in this build.\n");
-	return (1);
-#else // REFLEXIVE_FORWARDING
+	if (cl.reg_num > 0) {
+		printerr ("Reflexive Forwarding is disabled in this build, a uri cannot be received.\n");
+		return (1);
+	}
+#endif // REFLEXIVE_FORWARDING
+	/* Also needed without a uri: it finds the configuration directory */
 	if (cef_client_init (port_num, conf_path) < 0) {
 		printerr ("Failed to init the client package.\n");
 		return (1);
 	}
-	cl.fhdl = cef_client_connect ();
-	if (cl.fhdl < 1) {
-		printerr ("cefnetd is not running.\n");
-		return (1);
+	if (cl.reg_num > 0) {
+		cl.fhdl = cef_client_connect ();
+		if (cl.fhdl < 1) {
+			printerr ("cefnetd is not running.\n");
+			return (1);
+		}
 	}
 
 	/*
@@ -875,8 +1228,14 @@ int main (
 		Settings: the command line overrides cefcollectlog.conf
 	--------------------------------------------*/
 	cef_client_config_dir_get (conf_path);
-	if (config_read (conf_path, chunk_conf, csv_conf, &rotate_sec) < 0 ||
+	if (config_read (conf_path, chunk_conf, csv_conf, &rotate_sec, tcp_listen) < 0 ||
 		path_expand ((chunk_arg != NULL) ? chunk_arg : chunk_conf, chunk_file) < 0) {
+		goto end;
+	}
+	if (cl.reg_num == 0 && tcp_listen[0] == '\0') {
+		printerr ("neither a uri nor TCP_LISTEN of " CefC_CollectLog_Conf_File
+			" is specified.\n");
+		print_usage (stderr);
 		goto end;
 	}
 	if (save_f) {
@@ -904,9 +1263,28 @@ int main (
 		goto end;
 	}
 
+	if (tcp_listen[0] != '\0') {
+		cl.tcp_sock = tcp_listen_open (tcp_listen, tcp_desc, sizeof (tcp_desc));
+		if (cl.tcp_sock < 0) {
+			goto end;
+		}
+	}
+
 	signal (SIGINT, sigcatch);
 	signal (SIGTERM, sigcatch);
 	signal (SIGPIPE, SIG_IGN);
+
+	/* Shows what is received, so that a forgotten uri is noticed */
+	if (cl.reg_num > 0) {
+		printlog ("ICN: waiting for reports\n");
+	} else {
+		printwarn ("No uri is specified, reports are not received by ICN\n");
+	}
+	if (cl.tcp_sock >= 0) {
+		printlog ("TCP: listening on %s\n", tcp_desc);
+	} else {
+		printlog ("TCP: off (TCP_LISTEN is not set)\n");
+	}
 
 	if (receive_loop (&cl) == 0) {
 		ret = 0;
@@ -918,9 +1296,13 @@ int main (
 	printlog ("Terminate\n");
 
 end:
-	cef_client_close (cl.fhdl);
+	if (cl.tcp_sock >= 0) {
+		close (cl.tcp_sock);
+	}
+	if (cl.fhdl > 0) {
+		cef_client_close (cl.fhdl);
+	}
 	cef_collectlog_table_destroy (cl.tbl);
 
 	return (ret);
-#endif // REFLEXIVE_FORWARDING
 }

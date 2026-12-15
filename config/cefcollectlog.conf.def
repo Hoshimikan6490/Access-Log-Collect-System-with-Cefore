@@ -24,3 +24,18 @@
 # 2592000 (30 days).
 #
 #CSV_ROTATE_INTERVAL=3600
+
+#
+# Receives reports by TCP, sent by routers which have
+# ACCESS_LOG_DEST=<prefix>,tcp://<address>:<port> in cefnetd.conf.
+# TCP is off without this line. It can be specified only once.
+#   <port>                  all interfaces (IPv4 and IPv6)
+#   <IPv4 address>:<port>   only the interface with this address
+#   [<IPv6 address>]:<port> only the interface with this address
+# The address is an address of this machine, not of the routers. Host names are
+# not accepted. The port must be from 1024 to 65535, so root is not needed.
+# TCP reports are neither authenticated nor encrypted: do not expose the port to
+# untrusted networks. No command line argument overrides this value.
+#
+#TCP_LISTEN=9000
+#TCP_LISTEN=192.0.2.10:9000

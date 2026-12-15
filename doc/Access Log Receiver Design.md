@@ -2,27 +2,29 @@
 
 ## 1. Purpose and Scope
 
-`cefcollectlog` runs on the Producer side, receives the access-log reports sent by the routers, merges them and shows the results. It is implemented in `tools/cefcollectlog/`, except for TCP.
+`cefcollectlog` runs on the Producer side, receives the access-log reports sent by the routers, merges them and shows the results. It is implemented in `tools/cefcollectlog/`.
 
 The sender, the report format and the rules the numbers depend on are in [Access Log Transfer Design.md](<Access Log Transfer Design.md>) ("the transfer design"). This document does not repeat the report format (transfer design 6.1).
 
-- Transport: Reflexive Forwarding first. TCP is added later.
+- Transport: Reflexive Forwarding (ICN), and TCP when `TCP_LISTEN` is set (section 4.2). TCP is off by default.
 - Expected scale: tens of routers and thousands of contents.
 
 ## 2. Form and Command Line
 
 A resident tool in C under `tools/cefcollectlog/`, using `libcefore`. It runs in the foreground and stops on Ctrl+C (or SIGTERM).
 
-`cefcollectlog uri... [-f [result_dir]] [-m chunk_file] [-d config_file_dir] [-p port_num]`
+`cefcollectlog [uri...] [-f [result_dir]] [-m chunk_file] [-d config_file_dir] [-p port_num]`
 
 | Argument | Meaning | Default |
 | --- | --- | --- |
-| `uri` | What to receive; repeatable. A namespace (`ccnx:/ProducerA`) gets `/_system/access-log/report` appended. A URI which already contains these components is used as the report Name. | required |
+| `uri` | What to receive by ICN; repeatable. A namespace (`ccnx:/ProducerA`) gets `/_system/access-log/report` appended. A URI which already contains these components is used as the report Name. It has no effect on TCP. | required unless `TCP_LISTEN` is set |
 | `-f` | Also saves the results as CSV files (section 5). The directory is optional: the next argument is taken as it unless it starts with `-` or contains `:/`. | not saved |
 | `-m` | File of the chunk counts (section 7). | `CHUNK_FILE` |
 | `-d`, `-p` | Same as the other Cefore tools. | |
 
 Like the other tools it is installed set-user-ID, so that it can connect to cefnetd. It drops these rights right after connecting: every file is read and written as the user who started it. Messages go to standard error and results to standard output; messages of the Cefore library go to standard output, as in the other tools.
+
+Without a `uri` the tool does not connect to cefnetd, so cefnetd need not run; `cefnetd.conf` must still exist in the configuration directory. At start-up it writes which of ICN and TCP are received, with a warning when no `uri` is given, so that a forgotten `uri` is noticed. With a `uri`, a lost connection to cefnetd stops the tool, TCP included.
 
 ### 2.1 Configuration File
 
@@ -33,6 +35,7 @@ Like the other tools it is installed set-user-ID, so that it can connect to cefn
 | `CHUNK_FILE` | File of the chunk counts. | `~/cefcollectlog_chunks.csv` |
 | `CSV_DIR` | Directory used by `-f` without a directory. | `~/AccessLog` |
 | `CSV_ROTATE_INTERVAL` | Seconds after which a new CSV file is started; 60 to 2592000. | `3600` |
+| `TCP_LISTEN` | Where TCP reports are received (section 4.2). It can be specified only once and has no command line argument. | none (TCP off) |
 
 ## 3. Receiving Address
 
@@ -48,9 +51,13 @@ The report Name must contain `_system`, `access-log`, `report` consecutively (tr
 
 Only one application can register a Name with cefnetd. A second receiver for the same Name gets no reports; cefnetd writes the warning, the receiver is not told.
 
-## 4. Sessions
+## 4. Reception
 
-The protocol steps are in transfer design 6.4. Limits of this receiver:
+The protocol steps are in transfer design 6.4.
+
+### 4.1 Reflexive Forwarding Sessions
+
+Limits of this receiver:
 
 | Item | Value |
 | --- | --- |
@@ -62,9 +69,28 @@ The protocol steps are in transfer design 6.4. Limits of this receiver:
 
 A live sender resends the Trigger Interest every second, so the 10-second rule does not depend on `ACCESS_LOG_TRIGGER_RETRY_MAX`.
 
-### 4.1 Checks on a Part
+### 4.2 TCP
 
-A part is used only if it is at most 4096 bytes, has no line break, is JSON of the expected types with `schema_version` 1, and every `name` is Base64 of valid Name TLVs. Otherwise it is discarded with a warning; the session continues and counts the chunk as received.
+| `TCP_LISTEN` | Listens on |
+| --- | --- |
+| `<port>` | All interfaces, IPv4 and IPv6 (IPv4 only on a machine without IPv6). |
+| `<IPv4 address>:<port>` | The interface with this address. |
+| `[<IPv6 address>]:<port>` | The interface with this address (`[::]` is all interfaces). |
+
+The address is one of the receiver's own, the one the routers name in `ACCESS_LOG_DEST`. Host names are not accepted. The port must be from 1024 to 65535: the set-user-ID rights are dropped before listening, and these ports need no root. An invalid value, or a port which cannot be listened on, is a start-up error.
+
+| Item | Value |
+| --- | --- |
+| Concurrent connections | 64. A further one is closed at once, and that report is lost. |
+| Closing a connection | When the router closes it, when nothing arrives for 10 seconds, or when a length is larger than 4096. The parts already received are kept. |
+| Acknowledgement | None: the router does not learn whether the report was saved. |
+| Access control | None. Restrict it with `TCP_LISTEN` or a firewall. |
+
+The results are saved when a connection closes.
+
+### 4.3 Checks on a Part
+
+ICN and TCP parts are checked alike. A part is used only if it is at most 4096 bytes, has no line break, is JSON of the expected types with `schema_version` 1, and every `name` is Base64 of valid Name TLVs. Otherwise it is discarded with a warning; the session or connection continues (a session counts the chunk as received).
 
 Names outside the receiver's namespaces are accepted: a manual rule can send any content prefix to this receiver.
 
@@ -82,7 +108,7 @@ The CSV files of `-f` are the only data the tool writes. The reports themselves 
 - After a restart, files whose interval has not passed, or passed less than 10 minutes ago, are read back and continued. So a restart within the interval goes on in the same file. The whole file is rewritten from memory, which is why it has to be read first.
 - A file which cannot be read back (for example, edited by hand) is left as it is. A new file never overwrites an existing one: if its name is taken, it is named with the next free minute.
 - The directory is created if it is missing; its parent must exist.
-- A file is replaced as a whole when a session completes or is dropped, and when the tool stops. It is synchronized (`fsync`) before the Trigger Data is sent, so the data of every session reported as complete to the sender survives a crash of the receiver machine. If a file cannot be written, no Trigger Data is sent.
+- A file is replaced as a whole when a session completes or is dropped, when a TCP connection closes, and when the tool stops. It is synchronized (`fsync`) before the Trigger Data is sent, so the data of every session reported as complete to the sender survives a crash of the receiver machine. If a file cannot be written, no Trigger Data is sent.
 - Rows are freed from memory when their file's interval has passed and, for every row of the file, 10 minutes have passed since its window end and its last update. A report arriving after that makes a new row in the current file. A Contents Name is freed with its last row.
 - One directory is used by one running receiver.
 
@@ -110,7 +136,7 @@ A row is final (`1`) once a part of a final report (`final` true) contained it; 
 | estimate | Estimated retrieval count (section 7), shown whenever it can be calculated, otherwise empty |
 | name_tlv | CSV only: Base64 of the Name TLVs |
 
-- Terminal: a readable table. While running, the changed rows are printed, in the order in which they changed, when a session completes or is dropped. Reports are cumulative, so a row can appear again with larger values.
+- Terminal: a readable table. While running, the changed rows are printed, in the order in which they changed, when a session completes or is dropped, or a TCP connection closes. Reports are cumulative, so a row can appear again with larger values.
 - `-f`: CSV files with the same columns (section 5).
 - No filtering by time or Name.
 
@@ -134,19 +160,19 @@ Chunk file: one `<URI>,<number of chunks>` per line; lines starting with `#` are
 
 | File | Content |
 | --- | --- |
-| `tools/cefcollectlog/cefcollectlog.c` | Command line, configuration file, Reflexive Forwarding sessions |
+| `tools/cefcollectlog/cefcollectlog.c` | Command line, configuration file, Reflexive Forwarding sessions, TCP connections |
 | `tools/cefcollectlog/cefcollectlog_report.c` / `.h` | Parser of the report, merge, chunk file, table and CSV files |
 | `config/cefcollectlog.conf.def` | Template of the configuration file |
 | `tools/cefputfile/cefputfile.c` | The `-m` option |
 
-The tool needs `REFLEXIVE_FORWARDING`.
+Reception by ICN needs `REFLEXIVE_FORWARDING`; without it only TCP is received.
 
 ## 9. Limitations
 
-- Reports are not authenticated, so anyone can forge them.
+- Reports are not authenticated, so anyone can forge them. TCP is plain text.
 - Lost reports are not sent again (transfer design 1).
 - The estimate is wrong if the content under a Name is replaced by one with a different number of chunks.
 - Without `-f`, results are lost when the tool stops and the terminal output is gone.
 - Older files are not read back, and a freed row is forgotten. A report for such a row makes it again in the new file. Rows of the same window, router and Name in two files must not be added: merge them as in 6.1 (the larger counts, and final if either is final).
 - A file is rewritten at every session. With very many rows in one file this delays the sessions; a shorter interval reduces it. Old files are never deleted.
-- TCP reports are not received yet.
+- A TCP report is lost if the receiver is not running or fails to save it; the router is not told.

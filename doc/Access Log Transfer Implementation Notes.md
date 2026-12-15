@@ -1,6 +1,6 @@
 # Access Log Transfer: Implementation Notes
 
-Companion to [Access Log Transfer Design.md](<Access Log Transfer Design.md>) ("the plan"). The plan holds the design; this file holds the decisions that led to it, the code facts behind them, the hazards to watch when changing the code, the checks to run, and the choices open to review. The design is implemented; the receiver (`cefcollectlog`) does not accept TCP yet. Code facts come from reading the source; nothing here has been built or run.
+Companion to [Access Log Transfer Design.md](<Access Log Transfer Design.md>) ("the plan"). The plan holds the design; this file holds the decisions that led to it, the code facts behind them, the hazards to watch when changing the code, the checks to run, and the choices open to review. The design is implemented, including the receiver (`cefcollectlog`). Code facts come from reading the source; nothing here has been built or run.
 
 ## 1. Decisions
 
@@ -63,7 +63,7 @@ Why these, in short:
 - With a small window (`ACCESS_LOG_WINDOW=10`), confirm that windows close at multiples of the length and that an empty window sends nothing.
 - Make the buffer small and confirm the capacity snapshot, eviction warnings, and that the snapshot does not repeat on every record.
 - Confirm that a router never records its own report session (D3).
-- TCP: a receiver that reads the 4-byte length and the JSON, with the merge rule applied. The Producer receiver also computes the estimated retrieval count (design 2.3).
+- TCP with `cefcollectlog`: `TCP_LISTEN` as a port only (IPv4 and IPv6 routers), as an address, and malformed (expect a start-up error). Without a `uri` and with cefnetd stopped on the Producer, confirm the start-up warning and that rows are printed and saved. With a `uri` and `TCP_LISTEN` together, confirm both arrive. Without either, expect an error.
 - Reflexive Forwarding with the default 2-second lifetime, over one and over several routers; `cefsubfile` registered on the report Name can act as the receiver (it writes the parts to `RNP0x....out`). Check specifically that an application can answer regular Reflexive Interests without the Content Store.
 - A manual rule (ICN and TCP), a catch-all rule, and a wrong depth (expect the warning that names the destination).
 - A TCP rule with a host name (expect a start-up error).
@@ -92,4 +92,7 @@ The receiver design is [Access Log Receiver Design.md](<Access Log Receiver Desi
 
 - **Report address.** Announcing it to the routers (fetched by them, or embedded in Data) needs router changes and could be forged, so the existing `ACCESS_LOG_DEST` is used.
 - **Chunk counts.** Reporting them from the routers needs router and format changes, and `cefputfile` puts the End Chunk Number only on the last chunk. Fetching the content to find it would be costly and could be recorded as an access.
+- **TCP address.** `TCP_LISTEN` is in `cefcollectlog.conf`, not `cefnetd.conf`, which configures the sending router. Its address is optional: it is only needed to restrict the interface.
+- **`uri` optional.** It has no effect on TCP, so requiring it would force a meaningless Name and a running cefnetd on a TCP-only Producer.
+- **One thread.** cefnetd, the listening socket and the connections are polled together, so the result table needs no lock.
 - **Dropping a session by silence.** The sender's resend limit is configurable per router, while a live sender is heard from every second.

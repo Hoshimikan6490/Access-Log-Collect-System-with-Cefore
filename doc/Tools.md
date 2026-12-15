@@ -164,9 +164,9 @@ The "-f path" option specifies the name of the file to be pushed. It is a mandat
 
 ## 9. cefcollectlog
 
-cefcollectlog receives the access log reports which the routers send by Reflexive Forwarding, shows the merged results, and can save them as CSV files. Run it on the Producer side. To exit, press Ctrl + C. See [Access Log Receiver Design.md](<Access Log Receiver Design.md>).
+cefcollectlog receives the access log reports which the routers send by Reflexive Forwarding or TCP, shows the merged results, and can save them as CSV files. Run it on the Producer side. To exit, press Ctrl + C. See [Access Log Receiver Design.md](<Access Log Receiver Design.md>).
 
-`cefcollectlog uri... [-f [result_dir]] [-m chunk_file] [-d config_file_dir] [-p port_num]`
+`cefcollectlog [uri...] [-f [result_dir]] [-m chunk_file] [-d config_file_dir] [-p port_num]`
 
 | Parameter   | Description                                                   |
 | ----------- | ------------------------------------------------------------- |
@@ -176,7 +176,9 @@ cefcollectlog receives the access log reports which the routers send by Reflexiv
 
 The columns are the window, the router (`LOG_TAG_NAME`), the number of Data returned, the number of Faces (an approximation of the number of terminals below the router; do not add it up), the first and last access, `final` (1: a final report contained the row), the estimated retrieval count and the Name. CSV files also have the Name TLVs in Base64 (`name_tlv`).
 
-Without `-f` nothing is saved. `cefcollectlog.conf` in the Cefore configuration directory sets `CHUNK_FILE`, `CSV_DIR` and `CSV_ROTATE_INTERVAL` (seconds, default 3600).
+Without `-f` nothing is saved. `cefcollectlog.conf` in the Cefore configuration directory sets `CHUNK_FILE`, `CSV_DIR`, `CSV_ROTATE_INTERVAL` (seconds, default 3600) and `TCP_LISTEN`.
+
+TCP is received only if `TCP_LISTEN` is set (`<port>` for all interfaces, or `<address>:<port>`; the port is from 1024 to 65535); the routers then need `ACCESS_LOG_DEST=<prefix>,tcp://<address>:<port>`. With `TCP_LISTEN` the `uri` can be omitted, and then cefnetd need not run, but no report is received by ICN.
 
 ```
 cefputfile ccnx:/ProducerA/videoA -f videoA -m ~/cefcollectlog_chunks.csv
