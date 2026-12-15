@@ -41,6 +41,7 @@ Cefore is a software platform that enables ICN-based communications using CCNx-1
 | ccninfo      | tool    | Standard | Discover content and network information    |
 | cefsubfile   | tool    | Standard | Subscribe file using Reflexive Forwarding   |
 | cefpubfile   | tool    | Standard | Publish file using Reflexive Forwarding     |
+| cefcollectlog | tool   | Standard | Receive and merge access log reports on the Producer side |
 | csmgrd       | daemon  | csmgr    | Content Store manager daemon                |
 | csmgrdstart  | utility | csmgr    | Utility of starting csmgr daemon            |
 | csmgrdstop   | utility | csmgr    | Utility of stopping csmgr daemon            |

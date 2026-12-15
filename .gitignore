@@ -33,6 +33,7 @@ src/plugin/libcef_plugin.a
 
 tools/csmgr/csmgrstatus
 tools/ccninfo/ccninfo
+tools/cefcollectlog/cefcollectlog
 tools/cefgetchunk/cefgetchunk
 tools/cefgetfile/cefgetfile
 tools/cefgetstream/cefgetstream

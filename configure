@@ -12737,7 +12737,7 @@ fi
 
 
 
-ac_config_files="$ac_config_files Makefile src/Makefile src/cefnetd/Makefile src/include/Makefile src/include/cefore/Makefile src/lib/Makefile src/plugin/Makefile src/dlplugin/Makefile src/dlplugin/fwd_strategy/Makefile utils/Makefile config/Makefile tools/Makefile tools/cefgetstream/Makefile tools/cefputstream/Makefile tools/cefgetfile/Makefile tools/cefputfile/Makefile tools/cefgetchunk/Makefile tools/ccninfo/Makefile tools/cefsubfile/Makefile tools/cefpubfile/Makefile"
+ac_config_files="$ac_config_files Makefile src/Makefile src/cefnetd/Makefile src/include/Makefile src/include/cefore/Makefile src/lib/Makefile src/plugin/Makefile src/dlplugin/Makefile src/dlplugin/fwd_strategy/Makefile utils/Makefile config/Makefile tools/Makefile tools/cefgetstream/Makefile tools/cefputstream/Makefile tools/cefgetfile/Makefile tools/cefputfile/Makefile tools/cefgetchunk/Makefile tools/ccninfo/Makefile tools/cefsubfile/Makefile tools/cefpubfile/Makefile tools/cefcollectlog/Makefile"
 
 
 if test -z "$CSMGR_ENABLE_TRUE"; then :
@@ -13823,6 +13823,7 @@ do
     "tools/ccninfo/Makefile") CONFIG_FILES="$CONFIG_FILES tools/ccninfo/Makefile" ;;
     "tools/cefsubfile/Makefile") CONFIG_FILES="$CONFIG_FILES tools/cefsubfile/Makefile" ;;
     "tools/cefpubfile/Makefile") CONFIG_FILES="$CONFIG_FILES tools/cefpubfile/Makefile" ;;
+    "tools/cefcollectlog/Makefile") CONFIG_FILES="$CONFIG_FILES tools/cefcollectlog/Makefile" ;;
     "tools/csmgr/Makefile") CONFIG_FILES="$CONFIG_FILES tools/csmgr/Makefile" ;;
     "src/csmgrd/Makefile") CONFIG_FILES="$CONFIG_FILES src/csmgrd/Makefile" ;;
     "src/csmgrd/csmgrd/Makefile") CONFIG_FILES="$CONFIG_FILES src/csmgrd/csmgrd/Makefile" ;;

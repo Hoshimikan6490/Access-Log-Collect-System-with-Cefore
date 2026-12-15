@@ -1,0 +1,48 @@
+#
+# cefcollectlog.conf
+#
+# Settings of cefcollectlog, the receiver of the access log reports.
+# A line is KEY=VALUE. A leading "~/" is the home directory of the user who runs
+# the tool. Command line arguments override these values.
+#
+
+#
+# File of <URI>,<number of chunks>, used for the estimated retrieval count.
+# "-m" overrides this value.
+#
+#CHUNK_FILE=~/cefcollectlog_chunks.csv
+
+#
+# Directory of the CSV files. They are written only when "-f" is specified.
+# "-f <directory>" overrides this value.
+#
+#CSV_DIR=~/AccessLog
+
+#
+# Interval (seconds) after which a new CSV file is started.
+# This value must be greater than or equal to 60 and less than or equal to
+# 2592000 (30 days).
+#
+#CSV_ROTATE_INTERVAL=3600
+
+#
+# Receives reports by TCP, sent by routers which have
+# ACCESS_LOG_DEST=<prefix>,tcp://<address>:<port> in cefnetd.conf.
+# TCP is off without this line. It can be specified only once.
+#   <port>                  all interfaces (IPv4 and IPv6)
+#   <IPv4 address>:<port>   only the interface with this address
+#   [<IPv6 address>]:<port> only the interface with this address
+# The address is an address of this machine, not of the routers. Host names are
+# not accepted. The port must be from 1024 to 65535, so root is not needed.
+# TCP reports are neither authenticated nor encrypted: do not expose the port to
+# untrusted networks. No command line argument overrides this value.
+#
+#TCP_LISTEN=9000
+#TCP_LISTEN=192.0.2.10:9000
+
+#
+# Max number of TCP connections at once; a further one is closed at once.
+# This value must be greater than or equal to 1 and less than or equal to 1000.
+# The limit of open files (ulimit -n) must be at least this value plus 32.
+#
+#TCP_MAX_CONNECTIONS=64
