@@ -79,6 +79,7 @@ typedef struct {
 	uint16_t		name_len;
 } CefT_CollectLog_RegName;
 
+#ifdef REFLEXIVE_FORWARDING
 /* A Reflexive Interest in flight */
 typedef struct {
 	int			used;
@@ -98,6 +99,7 @@ typedef struct {
 	CefT_CollectLog_Req	req[CefC_CollectLog_Pipeline];
 	uint64_t		last_rx_us;
 } CefT_CollectLog_Session;
+#endif // REFLEXIVE_FORWARDING
 
 /* A TCP connection of a router */
 typedef struct {
@@ -187,6 +189,7 @@ now_us (
 	return ((uint64_t) tv.tv_sec * 1000000ULL + (uint64_t) tv.tv_usec);
 }
 
+#ifdef REFLEXIVE_FORWARDING
 /*--------------------------------------------------------------------------------------
 	Converts a URI of the command line into the report Name
 ----------------------------------------------------------------------------------------*/
@@ -235,6 +238,7 @@ reg_name_set (
 
 	return (0);
 }
+#endif // REFLEXIVE_FORWARDING
 
 /* Replaces a leading "~/" with $HOME */
 static int
@@ -1216,6 +1220,7 @@ int main (
 	cef_log_init ("cefcollectlog", 1);
 	cef_log_init2 (conf_path, 1/* for CEFNETD */);
 	cef_frame_init ();
+#ifdef REFLEXIVE_FORWARDING
 	for (i = 0 ; i < uri_num ; i++) {
 		size_t uri_len = strlen (uris[i]);
 
@@ -1231,9 +1236,8 @@ int main (
 		}
 		cl.reg_num++;
 	}
-
-#ifndef REFLEXIVE_FORWARDING
-	if (cl.reg_num > 0) {
+#else // REFLEXIVE_FORWARDING
+	if (uri_num > 0) {
 		printerr ("Reflexive Forwarding is disabled in this build, a uri cannot be received.\n");
 		return (1);
 	}

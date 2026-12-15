@@ -134,7 +134,7 @@ A row is final (`1`) once a part of a final report (`final` true) contained it; 
 | Column | Content |
 | --- | --- |
 | window start, window end | UTC, ISO 8601 |
-| router | `router_id` (the router's `LOG_TAG_NAME`). It is replaced on reception as follows: a first character `=`, `+`, `-` or `@` becomes `꞊` (U+A78A), `➕` (U+2795), `‐` (U+2010) or `ⓐ` (U+24D0), so that a spreadsheet does not take it as a formula; an ASCII control character becomes its control picture (U+2400 to U+241F, U+2421 for DEL); a C1 control character (U+0080 to U+009F) and a byte which is not valid UTF-8 become U+FFFD. |
+| router | `router_id` (the router's `LOG_TAG_NAME`). It is replaced on reception as follows: a first character `=`, `+`, `-` or `@`, or its full-width form, becomes `꞊` (U+A78A), `➕` (U+2795), `‐` (U+2010) or `ⓐ` (U+24D0), so that a spreadsheet does not take it as a formula; an ASCII control character becomes its control picture (U+2400 to U+241F, U+2421 for DEL); a C1 control character (U+0080 to U+009F) and a byte which is not valid UTF-8 become U+FFFD. |
 | name | URI of the Contents Name |
 | data | `data_return_count` |
 | faces | `unique_face_count` |

@@ -423,6 +423,26 @@ utf8_len (
 	return (len);
 }
 
+/* Returns the index in "=+-@" of the formula head at s, ASCII or full width, or -1 */
+static int
+formula_head (
+	const char* s,
+	int len
+) {
+	static const char heads[] = "=+-@";
+	static const char* const wides[] = {	/* U+FF1D, U+FF0B, U+FF0D, U+FF20 */
+		"\xef\xbc\x9d", "\xef\xbc\x8b", "\xef\xbc\x8d", "\xef\xbc\xa0"
+	};
+	int i;
+
+	for (i = 0 ; heads[i] != '\0' ; i++) {
+		if ((len == 1 && s[0] == heads[i]) || (len == 3 && memcmp (s, wides[i], 3) == 0)) {
+			return (i);
+		}
+	}
+	return (-1);
+}
+
 /* The router ID comes from the network.  An ASCII control character is replaced with its
    Unicode control picture, a C1 control character or a byte which is not UTF-8 with
    U+FFFD, and a first character which starts a formula in a spreadsheet with a
@@ -432,7 +452,6 @@ static void
 router_defuse (
 	char* router							/* [CefC_CollectLog_Router_Max + 1]			*/
 ) {
-	static const char heads[] = "=+-@";
 	static const char* const alikes[] = {	/* U+A78A, U+2795, U+2010, U+24D0 */
 		"\xea\x9e\x8a", "\xe2\x9e\x95", "\xe2\x80\x90", "\xe2\x93\x90"
 	};
@@ -443,7 +462,7 @@ router_defuse (
 
 	for (s = router ; *s != '\0' ; s += len) {
 		unsigned char c = (unsigned char) *s;
-		const char* p;
+		int head;
 
 		len = utf8_len ((const unsigned char*) s);
 		if (len == 0 || (c == 0xc2 && (unsigned char) s[1] <= 0x9f)) {
@@ -455,8 +474,8 @@ router_defuse (
 			out[n++] = (char) 0xe2;
 			out[n++] = (char) 0x90;
 			out[n++] = (char) ((c == 0x7f) ? 0xa1 : 0x80 + c);
-		} else if (s == router && (p = strchr (heads, c)) != NULL) {
-			memcpy (&out[n], alikes[p - heads], 3);
+		} else if (s == router && (head = formula_head (s, len)) >= 0) {
+			memcpy (&out[n], alikes[head], 3);
 			n += 3;
 		} else {
 			memcpy (&out[n], s, (size_t) len);
@@ -961,13 +980,15 @@ row_merge (
 		r->faces = e->faces;
 		changed = 1;
 	}
+	/* The times are shown and saved in seconds: a change within a second is none, or a row
+	   which was read back would look changed */
 	if (e->first_ts < r->first_ts) {
+		changed |= (e->first_ts / 1000000ULL != r->first_ts / 1000000ULL);
 		r->first_ts = e->first_ts;
-		changed = 1;
 	}
 	if (e->last_ts > r->last_ts) {
+		changed |= (e->last_ts / 1000000ULL != r->last_ts / 1000000ULL);
 		r->last_ts = e->last_ts;
-		changed = 1;
 	}
 	/* A capacity report which arrives later does not clear it */
 	if (part->final && !r->final) {
