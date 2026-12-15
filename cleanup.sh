@@ -10,6 +10,7 @@
 #   - /usr/local/sbin/ 以下のデーモンと制御コマンド (cefnetd, cefctrl など)
 #   - /usr/local/bin/  以下の各種ツール・ユーティリティ
 #   - /usr/local/lib/  以下のCeforeのライブラリ
+#   - /usr/local/include/ 以下のCeforeのヘッダ
 #   - /tmp/cef_*.* /tmp/csmgr_*.* (残留ソケットファイル)
 #   - ソースツリー内のビルド生成物 (make distclean)
 #
@@ -53,6 +54,16 @@ check_sudo() {
 stop_daemons() {
     sep
     info "デーモン停止"
+
+    # Stopped before cefnetd, so that it can save its results and deregister
+    if pgrep -x cefcollectlog > /dev/null 2>&1; then
+        info "cefcollectlog を停止します..."
+        sudo pkill -x cefcollectlog 2>/dev/null || true
+        sleep 1
+        ok "cefcollectlog 停止"
+    else
+        info "cefcollectlog は動いていません"
+    fi
 
     if pgrep -x cefnetd > /dev/null 2>&1; then
         info "cefnetd を停止します..."
@@ -109,7 +120,7 @@ remove_installed() {
     for f in "${daemons[@]}"; do
         local path="${CEFORE_INSTALL_DIR}/sbin/${f}"
         if [ -f "${path}" ]; then
-            # ((removed++)) は0のとき終了ステータス1になるため使わない
+            # Not ((removed++)): its exit status is 1 when the value is 0
             sudo rm -f "${path}" && ok "削除: ${path}" && removed=$((removed + 1)) || warn "削除失敗: ${path}"
         fi
     done
@@ -134,7 +145,7 @@ remove_installed() {
     done
 
     # --- lib: ライブラリ ---
-    # libcef* は無関係なライブラリ (libcef.so など) にも一致するので使わない
+    # Not libcef*: it also matches unrelated libraries such as libcef.so
     local lib_dir="${CEFORE_INSTALL_DIR}/lib"
     local libs
     libs=$(find "${lib_dir}" -maxdepth 1 \( -name 'libcefore*' -o -name 'libcef_plugin*' \
@@ -146,6 +157,15 @@ remove_installed() {
     else
         info "ライブラリは見つかりませんでした (${lib_dir})"
     fi
+
+    # --- include: headers ---
+    local inc
+    for inc in cefore csmgrd conpubd; do
+        local inc_dir="${CEFORE_INSTALL_DIR}/include/${inc}"
+        if [ -d "${inc_dir}" ]; then
+            sudo rm -rf "${inc_dir}" && ok "削除: ${inc_dir}" && removed=$((removed + 1)) || warn "削除失敗: ${inc_dir}"
+        fi
+    done
 
     # ldconfigを更新してキャッシュから消す
     sudo ldconfig 2>/dev/null && ok "ldconfig 更新" || warn "ldconfig 失敗 (影響は軽微)"
@@ -212,9 +232,9 @@ main() {
     echo "  ソースDir      : ${SRC_DIR:-（未指定・スキップ）}"
     echo ""
     echo "  削除対象:"
-    echo "    ・cefnetd / csmgrd / conpubd（デーモン停止を含む）"
+    echo "    ・cefnetd / csmgrd / conpubd（デーモン停止を含む。cefcollectlog も停止）"
     echo "    ・各種ツール・ユーティリティ"
-    echo "    ・Ceforeのライブラリ"
+    echo "    ・Ceforeのライブラリとヘッダ"
     echo "    ・/tmp の残留ソケットファイル"
     if [ -n "${SRC_DIR}" ]; then
     echo "    ・ソースツリーのビルド生成物（make distclean）"
@@ -248,7 +268,8 @@ main() {
     else
         echo "  cd /path/to/cefore-0.12.0"
     fi
-    echo "  ./build.sh"
+    echo "  ./build.sh                  # csmgr なし"
+    echo "  ./build.sh --enable-csmgr   # csmgr あり (CS_MODE=2)"
     echo ""
 }
 
