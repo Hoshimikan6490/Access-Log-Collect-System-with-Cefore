@@ -83,6 +83,7 @@ static struct timeval start_t;
 static struct timeval end_t;
 static uint64_t stat_send_frames = 0;
 static uint64_t stat_send_bytes = 0;
+static int send_failed_f = 0;	/* set if a message could not be sent completely */
 
 /****************************************************************************************
  Static Function Declaration
@@ -790,9 +791,15 @@ int main (
 
 		if (work_buff_idx > 0) {
 #ifndef TO_CSMGRD
-			cef_client_message_input (fhdl, work_buff, work_buff_idx);
+			if (cef_client_message_input (fhdl, work_buff, work_buff_idx)
+					!= (int) work_buff_idx) {
+				send_failed_f = 1;
+			}
 #else
-/*//@@@@@@@@@*/			cef_client_message_input (fhdl, work_buff, work_buff_idx);
+/*//@@@@@@@@@*/			if (cef_client_message_input (fhdl, work_buff, work_buff_idx)
+/*//@@@@@@@@@*/					!= (int) work_buff_idx) {
+/*//@@@@@@@@@*/				send_failed_f = 1;
+/*//@@@@@@@@@*/			}
 #endif
 			work_buff_idx = 0;
 		} else {
@@ -818,7 +825,7 @@ int main (
 	}
 
 	/* Only for a file which was published completely */
-	if (chunk_file && seqnum > 0 && stat_send_bytes == (uint64_t) statBuf.st_size) {
+	if (chunk_file && !send_failed_f && seqnum > 0 && stat_send_bytes == (uint64_t) statBuf.st_size) {
 		chunk_file_append (chunk_file, uri, seqnum);
 	}
 
