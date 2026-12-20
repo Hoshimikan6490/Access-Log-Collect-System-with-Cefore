@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <stdint.h>
 #include <errno.h>
 #include <limits.h>
@@ -53,6 +54,9 @@
 #define CefC_CollectLog_Skew_Us			300000000ULL	/* Start in the future		*/
 #define CefC_CollectLog_Age_Us			86400000000ULL	/* End in the past			*/
 #define CefC_CollectLog_Window_Us		86400000000ULL	/* Max ACCESS_LOG_WINDOW	*/
+/* The first line of a CSV file, shared by the writer and the reader					*/
+#define CefC_CollectLog_Csv_Header		\
+	"window_start,window_end,router,name,data,faces,first,last,final,estimate,name_tlv,router_b64"
 
 /****************************************************************************************
  Structure Declarations
@@ -1243,6 +1247,31 @@ csv_read_line (
 	return (router_decode (b64_end + 1, strlen (b64_end + 1), l->router));
 }
 
+/* Checks the first line of a file: it has to be the header which rows_write makes.  A BOM,
+   the case, spaces and quotes (an editor may change them) are ignored */
+static int
+csv_header_match (
+	const char* s
+) {
+	const char* h = CefC_CollectLog_Csv_Header;
+
+	if (strncmp (s, "\xef\xbb\xbf", 3) == 0) {
+		s += 3;
+	}
+	for ( ; ; s++) {
+		if (*s == ' ' || *s == '\t' || *s == '"') {
+			continue;
+		}
+		if (tolower ((unsigned char) *s) != *h) {
+			return (0);
+		}
+		if (*h == '\0') {
+			return (1);
+		}
+		h++;
+	}
+}
+
 /* Reads the rows of one file.  With period == NULL the file is only checked */
 static int								/* 0: success, -1: not readable, -2: no memory	*/
 csv_read_file (
@@ -1268,8 +1297,13 @@ csv_read_file (
 		int created;
 
 		line[strcspn (line, "\r\n")] = '\0';
-		/* The header is made again when the file is written */
+		/* A file without the header is not one which this tool wrote.  The header itself is
+		   made again when the file is written */
 		if (header) {
+			if (!csv_header_match (line)) {
+				res = -1;
+				break;
+			}
 			header = 0;
 			continue;
 		}
@@ -1311,7 +1345,8 @@ csv_read_file (
 			period->dirty = 1;
 		}
 	}
-	if (res == 0 && ferror (fp)) {
+	/* An empty file has no header either */
+	if (res == 0 && (header || ferror (fp))) {
 		res = -1;
 	}
 	free (line);
@@ -1585,7 +1620,7 @@ rows_write (
 	size_t i;
 
 	if (csv) {
-		fprintf (fp, "window_start,window_end,router,name,data,faces,first,last,final,estimate,name_tlv,router_b64\n");
+		fprintf (fp, CefC_CollectLog_Csv_Header "\n");
 	} else {
 		fprintf (fp, "%-20s %-20s %-20s %10s %6s %-20s %-20s %5s %10s %s\n",
 			"window_start", "window_end", "router", "data", "faces",
