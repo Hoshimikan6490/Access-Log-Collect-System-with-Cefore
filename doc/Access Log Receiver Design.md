@@ -110,7 +110,7 @@ The CSV files of `-f` are the only data the tool writes. The reports themselves 
 - The rows of a file are in the order in which they were first received. An update does not move a row.
 - The interval is counted from the time in the file name (to the minute).
 - A file is UTF-8 with a BOM, so that Excel reads it as UTF-8.
-- A file is read back from its `name_tlv` column (the Base64 of the Name TLVs), not from the URI: a URI does not always convert back to the same Name.
+- A file is read back from its `name_tlv` column (the Base64 of the Name TLVs) and its `router_b64` column (the Base64 of the router ID as the router sent it), not from the `name` and `router` columns: a URI does not always convert back to the same Name, and the `router` column is the replaced copy for showing (6.2), which two router IDs can share.
 - A row which is found in two read files is kept in the newer one, and the older file is written without it the next time the files are saved.
 - After a restart, files whose interval has not passed, or passed less than 10 minutes ago, are read back and continued. So are files with a row whose window has not ended, or ended less than 10 minutes ago (a window may be longer than the interval); files not written for more than a day and 10 minutes are not opened. So a restart within the interval goes on in the same file. The whole file is rewritten from memory, which is why it has to be read first.
 - A file which cannot be read back (for example, edited by hand) is left as it is. A new file never overwrites an existing one: if its name is taken, it is named with the next free minute.
@@ -123,7 +123,7 @@ The CSV files of `-f` are the only data the tool writes. The reports themselves 
 
 ### 6.1 Rows
 
-One row is `(router_id, window_start, window_end, Contents Name)`. All parts and revisions of a row are merged as in transfer design 2.3: the maximum of `data_return_count` and of `unique_face_count`, the minimum of `first_event_ts`, the maximum of `last_event_ts`. Routers with different window lengths keep their own rows.
+One row is `(router_id, window_start, window_end, Contents Name)`. The `router_id` is compared as the router sent it, so two IDs which look the same after the replacement of 6.2 (for example `+R` and `＋R`) keep their own rows. All parts and revisions of a row are merged as in transfer design 2.3: the maximum of `data_return_count` and of `unique_face_count`, the minimum of `first_event_ts`, the maximum of `last_event_ts`. Routers with different window lengths keep their own rows.
 
 A row is final (`1`) once a part of a final report (`final` true) contained it; a capacity report which arrives later does not clear it. A row which is not final (`0`) holds only the values of capacity reports: the final report has not arrived yet or was lost, or the entry was evicted at the router before the window closed. A final row can still be an undercount (transfer design 2.3).
 
@@ -134,7 +134,7 @@ A row is final (`1`) once a part of a final report (`final` true) contained it; 
 | Column | Content |
 | --- | --- |
 | window start, window end | UTC, ISO 8601 |
-| router | `router_id` (the router's `LOG_TAG_NAME`). It is replaced on reception as follows: a first character `=`, `+`, `-` or `@`, or its full-width form, becomes `꞊` (U+A78A), `➕` (U+2795), `‐` (U+2010) or `ⓐ` (U+24D0), so that a spreadsheet does not take it as a formula; an ASCII control character becomes its control picture (U+2400 to U+241F, U+2421 for DEL); a C1 control character (U+0080 to U+009F) and a byte which is not valid UTF-8 become U+FFFD. |
+| router | `router_id` (the router's `LOG_TAG_NAME`). A copy of it is replaced on output only, and the row keeps the original. The replacement is: a first character `=`, `+`, `-` or `@`, or its full-width form, becomes `꞊` (U+A78A), `➕` (U+2795), `‐` (U+2010) or `ⓐ` (U+24D0), so that a spreadsheet does not take it as a formula; an ASCII control character becomes its control picture (U+2400 to U+241F, U+2421 for DEL); a C1 control character (U+0080 to U+009F) and a byte which is not valid UTF-8 become U+FFFD. |
 | name | URI of the Contents Name |
 | data | `data_return_count` |
 | faces | `unique_face_count` |
@@ -142,6 +142,7 @@ A row is final (`1`) once a part of a final report (`final` true) contained it; 
 | final | `1` if a final report contained the row, otherwise `0` (6.1) |
 | estimate | Estimated retrieval count (section 7), shown whenever it can be calculated, otherwise empty |
 | name_tlv | CSV only: Base64 of the Name TLVs |
+| router_b64 | CSV only: Base64 of the `router_id` as the router sent it (the last column) |
 
 - Terminal: a readable table. While running, the changed rows are printed, in the order in which they changed, when a session completes or is dropped, or a TCP connection closes. Reports are cumulative, so a row can appear again with larger values.
 - `-f`: CSV files with the same columns (section 5).

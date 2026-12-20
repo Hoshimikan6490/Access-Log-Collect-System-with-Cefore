@@ -33,6 +33,9 @@
 
 /* A router ID after router_defuse: a replaced byte takes 3 bytes in UTF-8			*/
 #define CefC_CollectLog_Router_Max		(CefC_Max_Log_Tag_Size * 3)
+/* Base64 of the longest router ID, and the buffer which decoding it needs			*/
+#define CefC_CollectLog_RouterB64_Max	((CefC_Max_Log_Tag_Size + 2) / 3 * 4)
+#define CefC_CollectLog_RouterDec_Max	(CefC_CollectLog_RouterB64_Max / 4 * 3)
 #define CefC_CollectLog_Entry_Max		64		/* Max "contents" elements of one part		*/
 #define CefC_CollectLog_NamePool		4096	/* Decoded Names of one part				*/
 #define CefC_CollectLog_Bucket_Init		1024	/* Power of 2								*/
@@ -69,7 +72,7 @@ typedef struct _CefT_CollectLog_Row {
 	struct _CefT_CollectLog_Row*	next;
 	uint32_t		hashv;
 	CefT_CollectLog_Name*	name;
-	char			router[CefC_CollectLog_Router_Max + 1];
+	char			router[CefC_Max_Log_Tag_Size + 1];	/* As the router sent it		*/
 	uint64_t		window_start;
 	uint64_t		window_end;
 	uint64_t		data;
@@ -123,7 +126,7 @@ typedef struct {
 } CefT_CollectLog_Entry;
 
 typedef struct {
-	char					router[CefC_CollectLog_Router_Max + 1];
+	char					router[CefC_Max_Log_Tag_Size + 1];	/* As the router sent it	*/
 	uint64_t				window_start;
 	uint64_t				window_end;
 	int						final;
@@ -446,19 +449,54 @@ formula_head (
 	return (-1);
 }
 
-/* The router ID comes from the network.  An ASCII control character is replaced with its
-   Unicode control picture, a C1 control character or a byte which is not UTF-8 with
-   U+FFFD, and a first character which starts a formula in a spreadsheet with a
-   look-alike which has no full-width or compatibility mapping back to it.  This is done on
-   reception, so that the row is the same one after the CSV file is read back */
+/* Decodes a Base64 router ID.  Returns 0, or -1 */
+static int
+router_decode (
+	const char* b64,
+	size_t b64_len,
+	char* out								/* [CefC_Max_Log_Tag_Size + 1]				*/
+) {
+	unsigned char dec[CefC_CollectLog_RouterDec_Max];
+	int n = 0;
+
+	if (b64_len != 0) {
+		if (b64_len % 4 != 0 || b64_len / 4 * 3 > sizeof (dec)) {
+			return (-1);
+		}
+		n = EVP_DecodeBlock (dec, (const unsigned char*) b64, (int) b64_len);
+		if (n < 0) {
+			return (-1);
+		}
+		/* EVP_DecodeBlock counts the padding as data */
+		if (b64[b64_len - 1] == '=') {
+			n--;
+		}
+		if (b64[b64_len - 2] == '=') {
+			n--;
+		}
+		if (n < 0 || n > CefC_Max_Log_Tag_Size || memchr (dec, 0, (size_t) n) != NULL) {
+			return (-1);
+		}
+		memcpy (out, dec, (size_t) n);
+	}
+	out[n] = '\0';
+
+	return (0);
+}
+
+/* The router ID comes from the network and is the key of a row as it is.  For showing it,
+   an ASCII control character is replaced with its Unicode control picture, a C1 control
+   character or a byte which is not UTF-8 with U+FFFD, and a first character which starts a
+   formula in a spreadsheet with a look-alike which has no full-width or compatibility
+   mapping back to it.  This is done on output only, to a copy */
 static void
 router_defuse (
-	char* router							/* [CefC_CollectLog_Router_Max + 1]			*/
+	const char* router,
+	char* out								/* [CefC_CollectLog_Router_Max + 1]			*/
 ) {
 	static const char* const alikes[] = {	/* U+A78A, U+2795, U+2010, U+24D0 */
 		"\xea\x9e\x8a", "\xe2\x9e\x95", "\xe2\x80\x90", "\xe2\x93\x90"
 	};
-	char out[CefC_CollectLog_Router_Max + 1];
 	size_t n = 0;
 	const char* s;
 	int len;
@@ -486,7 +524,6 @@ router_defuse (
 		}
 	}
 	out[n] = '\0';
-	strcpy (router, out);
 }
 
 static int
@@ -529,10 +566,7 @@ parse_part (
 			break;
 		case 1:
 			/* The limit of the sender, not the size of the buffer */
-			res = js_string (&js, part->router, CefC_Max_Log_Tag_Size + 1);
-			if (res >= 0) {
-				router_defuse (part->router);
-			}
+			res = js_string (&js, part->router, sizeof (part->router));
 			break;
 		case 3:
 			res = js_uint (&js, &part->window_start);
@@ -1090,7 +1124,7 @@ cef_collectlog_table_is_saved (
 typedef struct {
 	uint64_t	window_start;
 	uint64_t	window_end;
-	char		router[CefC_CollectLog_Router_Max + 1];
+	char		router[CefC_Max_Log_Tag_Size + 1];	/* As the router sent it			*/
 	unsigned char	name[CefC_CollectLog_Dec_Max];
 	int			name_len;
 	uint64_t	data;
@@ -1171,11 +1205,12 @@ csv_read_line (
 	CefT_CollectLog_Line* l
 ) {
 	unsigned long long data, faces;
+	const char* b64_end;
 	int len = 0;
 
 	if (csv_read_time (&s, &l->window_start) < 0 ||
 		csv_read_time (&s, &l->window_end) < 0 ||
-		csv_read_text (&s, l->router, sizeof (l->router)) < 0 ||
+		csv_read_text (&s, NULL, 0) < 0 ||		/* The router is only for the reader */
 		csv_read_text (&s, NULL, 0) < 0 ||		/* The URI is only for the reader */
 		sscanf (s, "%llu,%llu,%n", &data, &faces, &len) != 2 || len == 0) {
 		return (-1);
@@ -1189,14 +1224,23 @@ csv_read_line (
 	}
 	l->final = (s[0] == '1');
 
-	/* The Name is made from its TLVs, which follow the estimate */
+	/* The Name is made from its TLVs, which follow the estimate, and the router ID from the
+	   Base64 after them.  The router column is only for the reader */
 	s = strchr (s + 2, ',');
 	if (s == NULL) {
 		return (-1);
 	}
-	l->name_len = name_decode (s + 1, strlen (s + 1), l->name, sizeof (l->name));
+	s++;
+	b64_end = strchr (s, ',');
+	if (b64_end == NULL) {
+		return (-1);
+	}
+	l->name_len = name_decode (s, (size_t) (b64_end - s), l->name, sizeof (l->name));
+	if (l->name_len < 0) {
+		return (-1);
+	}
 
-	return ((l->name_len < 0) ? -1 : 0);
+	return (router_decode (b64_end + 1, strlen (b64_end + 1), l->router));
 }
 
 /* Reads the rows of one file.  With period == NULL the file is only checked */
@@ -1541,7 +1585,7 @@ rows_write (
 	size_t i;
 
 	if (csv) {
-		fprintf (fp, "window_start,window_end,router,name,data,faces,first,last,final,estimate,name_tlv\n");
+		fprintf (fp, "window_start,window_end,router,name,data,faces,first,last,final,estimate,name_tlv,router_b64\n");
 	} else {
 		fprintf (fp, "%-20s %-20s %-20s %10s %6s %-20s %-20s %5s %10s %s\n",
 			"window_start", "window_end", "router", "data", "faces",
@@ -1556,7 +1600,10 @@ rows_write (
 		char last[CefC_CollectLog_Time_Len];
 		char est[64];
 		char b64[CefC_CollectLog_B64_Max + 1];
+		char router[CefC_CollectLog_Router_Max + 1];
+		char router_b64[CefC_CollectLog_RouterB64_Max + 1];
 
+		router_defuse (r->router, router);
 		format_time (r->window_start, start);
 		format_time (r->window_end, end);
 		format_time (r->first_ts, first);
@@ -1565,16 +1612,18 @@ rows_write (
 
 		if (csv) {
 			fprintf (fp, "%s,%s,", start, end);
-			csv_field (fp, r->router);
+			csv_field (fp, router);
 			fputc (',', fp);
 			csv_field (fp, n->uri);
 			EVP_EncodeBlock ((unsigned char*) b64, n->name, n->name_len);
-			fprintf (fp, ",%llu,%llu,%s,%s,%d,%s,%s\n",
+			EVP_EncodeBlock ((unsigned char*) router_b64,
+				(const unsigned char*) r->router, (int) strlen (r->router));
+			fprintf (fp, ",%llu,%llu,%s,%s,%d,%s,%s,%s\n",
 				(unsigned long long) r->data, (unsigned long long) r->faces,
-				first, last, r->final, est, b64);
+				first, last, r->final, est, b64, router_b64);
 		} else {
 			fprintf (fp, "%-20s %-20s %-20s %10llu %6llu %-20s %-20s %5d %10s %s\n",
-				start, end, r->router,
+				start, end, router,
 				(unsigned long long) r->data, (unsigned long long) r->faces,
 				first, last, r->final, est, n->uri);
 		}
