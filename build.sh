@@ -1,6 +1,18 @@
 #!/bin/bash
 
+# Usage: ./build.sh [--enable-csmgr]
+#   --enable-csmgr  also builds csmgrd and its tools (needed for CS_MODE=2)
+
 set -e
+
+CONFIGURE_OPTS=(--enable-cache --enable-debug)
+
+for arg in "$@"; do
+    case "${arg}" in
+        --enable-csmgr) CONFIGURE_OPTS+=("${arg}") ;;
+        *) echo "使い方: $0 [--enable-csmgr]" >&2; exit 1 ;;
+    esac
+done
 
 echo "=== Install dependencies ==="
 
@@ -21,7 +33,7 @@ echo "=== Configure ==="
 
 autoconf
 automake
-./configure --enable-cache --enable-debug
+./configure "${CONFIGURE_OPTS[@]}"
 
 echo "=== Build ==="
 

@@ -9,12 +9,12 @@ cefnetd.conf describes the cefnetd parameter settings. The parameters must be in
 | Parameter | Description | Default |
 | - | - | - |
 | NODE_NAME     | Name of the node. <br> Specifies the name of your node in a string that can be used as a URI.| "" (null) |
-| LOG_TAG_NAME | Name used as the router identifier in access log tags (maximum 20 bytes). It must be unique among the routers on a path: a router also records an access when the tag on the Data equals its own name, so duplicated names cause double counting. If empty, `NODE_NAME` is used; when `NODE_NAME` is also unset, cefnetd uses its IP address as the node name. | "" (uses `NODE_NAME`) |
+| LOG_TAG_NAME | Name used as the router identifier in access log tags (maximum 20 bytes). It must be unique among the routers on a path: a router also records an access when the tag on the Data equals its own name, so duplicated names cause double counting. It must also be unique among all routers which report to the same receiver, because the receiver merges the reports of equal names and one of the counts is lost. If empty, `NODE_NAME` is used; when `NODE_NAME` is also unset, cefnetd uses its IP address as the node name. | "" (uses `NODE_NAME`) |
 | ENABLE_ACCESS_LOG | Enables the access log tag collection. <br> 0: Disable <br> 1: Enable | 0 |
 | ACCESS_LOG_BUFFER_SIZE | Number of entries of the access log aggregation state. Records of the same Face and the same Contents Name (without the chunk number) are aggregated into one entry, which holds the first/last event time and the number of Data returned (all chunks). When the state is full, the least recently accessed entry is overwritten. Only used when `ENABLE_ACCESS_LOG=1`. <br> Range: 1 <= n <= 1048576 | 4096 |
 | ACCESS_LOG_NAME_MAX | Max length (bytes) of a Contents Name to record in the access log. A longer name is not recorded. Memory usage is about `(ACCESS_LOG_NAME_MAX + 64) * ACCESS_LOG_BUFFER_SIZE` bytes, plus up to `ACCESS_LOG_QUEUE_LEN` queued snapshots and the snapshot being sent. <br> Range: 1 <= n <= 1024. `ACCESS_LOG_BUFFER_SIZE * ACCESS_LOG_NAME_MAX` must be at most 67108864 (64 MiB); otherwise cefnetd fails to start. | 256 |
 | ACCESS_LOG_WINDOW | Length (sec) of the aggregation window. Windows are fixed UTC intervals aligned to the Unix epoch, so the routers need synchronized clocks. The final report of a window is sent when it closes; an empty window is not sent. <br> Range: 10 <= n <= 86400 | 600 |
-| ACCESS_LOG_SNAPSHOT_THRESHOLD | When the number of entries created since the last snapshot reaches this percentage of `ACCESS_LOG_BUFFER_SIZE`, a cumulative snapshot is created and queued for transfer (the window stays open). Replaces `ACCESS_LOG_SWAP_THRESHOLD`. <br> Range: 1 <= n <= 100 | 80 |
+| ACCESS_LOG_SNAPSHOT_THRESHOLD | When the number of entries created since the last snapshot reaches this percentage of `ACCESS_LOG_BUFFER_SIZE`, a cumulative snapshot is created and queued for transfer (the window stays open). <br> Range: 1 <= n <= 100 | 80 |
 | ACCESS_LOG_QUEUE_LEN | Number of snapshots which can wait for transfer. When the queue is full, the oldest unsent capacity snapshot (which may be the new one) is discarded. The final report of a window is discarded only when the queue holds nothing but final reports and another one arrives. <br> Range: 1 <= n <= 64 | 4 |
 | ACCESS_LOG_DEST_DEPTH | Number of leading Name components used as the Producer namespace. A report is sent to `<namespace>/_system/access-log/report` (e.g. 1: `/ProducerA/video/videoA` is reported to `ccnx:/ProducerA/_system/access-log/report`). The Producer must accept that Name, and a FIB entry which covers it must exist on the router (the default route is enough). <br> Range: 1 <= n <= 32 | 1 |
 | ACCESS_LOG_DEST | Manual destination rule, `ACCESS_LOG_DEST=<prefix>,<destination>`; the line can be repeated (up to 16). The rule with the longest matching prefix (on Name-component boundaries) wins over `ACCESS_LOG_DEST_DEPTH`. `<prefix>` is a `ccnx:/` URI without comma (`ccnx:/` matches every Name). `<destination>` is a report Name containing `/_system/access-log/report` (Reflexive Forwarding) or `tcp://address:port` (JSON parts, each prefixed with its length as a 4-byte network-byte-order integer; no response, no retry). The address is a numeric IPv4 address or `[IPv6 address]`; host names are not accepted. A malformed line is a start-up error. | none |
@@ -95,3 +95,25 @@ plugin.conf is required only when plug-in libraries are used. It must be placed 
 | --------- | --------- | ----------- | ------- |
 | COMMON    | log       | Logging of plugin. yes=enabled, no=disabled|no|
 | TRANSPORT | samptp    | Sample transport plugin. yes=enabled, no=disabled|no|
+
+## 6. log_tag.yaml
+log_tag.yaml selects, by Contents Name, the content whose accesses are collected. It is placed in the configuration directory and is used on the Producer side only; routers need no entry. cefnetd reads it at start-up, so restart cefnetd after changing it. Without the file there are no entries.
+
+```yaml
+LCL:
+  - name: "ccnx:/example/content"
+    collect: false
+  - name: "ccnx:/example/video/*"
+    collect: true
+```
+
+| Key | Description |
+| --- | ----------- |
+| name | Contents Name in URI form. It must start with `ccnx:/`. A name matches exactly (case-sensitive, chunk number ignored). A name ending with `/*` matches every name under that prefix, at any depth. |
+| collect | `true` (or `1`): a Log Tag is attached to the Data when this node acts as the Producer for the name. Any other value, or no `collect` line: any Log Tag is removed from the Data. |
+
+- When several entries match, an exact name wins over a wildcard, and the longest prefix wins among wildcards. Between entries of the same name, `true` wins.
+- A node with no matching entry for a name handles it as a router.
+- The report Name of the access log (`/_system/access-log/report`) and Reflexive Forwarding session Data are never tagged, whatever the file says.
+- The file is read line by line, not by a full YAML parser. Only the `name` and `collect` lines are used; do not put a comment after a value on the same line.
+- Up to 128 entries are used. A further entry, a name without `ccnx:/`, or a name longer than 2047 bytes is ignored with a warning.
